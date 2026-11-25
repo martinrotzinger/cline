@@ -39,7 +39,11 @@ function sanitizeToken(value: string): string {
 	return value.replace(/[^a-zA-Z0-9._-]+/g, "_");
 }
 
-function parseRef(
+/**
+ * Parse a `kline://original/{agentId}/{spanId}#L{line}` reference. Exported so
+ * URI resolution (read_files) and the store agree on the exact reference form.
+ */
+export function parseKlineOriginalRef(
 	ref: string,
 ): { agentId: string; spanId: string; line: number } | undefined {
 	if (!ref.startsWith(KLINE_REF_PREFIX)) {
@@ -168,7 +172,7 @@ export class KlineOriginalDataStore {
 		const index = this.loadIndex();
 		const valid = new Set<string>();
 		for (const ref of refs) {
-			const parsed = parseRef(ref);
+			const parsed = parseKlineOriginalRef(ref);
 			if (!parsed) {
 				continue;
 			}
@@ -185,7 +189,7 @@ export class KlineOriginalDataStore {
 	async resolveRef(
 		ref: string,
 	): Promise<{ absolutePath: string; line: number } | undefined> {
-		const parsed = parseRef(ref);
+		const parsed = parseKlineOriginalRef(ref);
 		if (!parsed) {
 			return undefined;
 		}

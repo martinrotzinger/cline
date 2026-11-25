@@ -37,7 +37,7 @@ const GlobalSettingsStringListSchema = z
 	});
 
 const GlobalCompactionStrategySchema = z
-	.enum(["basic", "agentic"])
+	.enum(["basic", "agentic", "kline"])
 	.catch("agentic");
 
 const ModelToolSettingsSchema = z

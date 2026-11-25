@@ -149,11 +149,11 @@ function composeSummaryText(input: {
 		"",
 		"## Archived Originals",
 		"",
-		"Details folded out of this context were preserved as immutable artifacts and consolidated into thematic topic files under:",
+		"Details folded out of this context were consolidated into thematic topic files under:",
 		"",
 		input.rootDir,
 		"",
-		"Topic files (index.md, topics/*.md) list sources as kline://original/... references. The same directory holds the original {spanId}.jsonl transcripts; resolve a reference to its absolute path and line number and load it with a file-read tool when details are needed.",
+		"Retrieval with read_files (path = the URI): `kline://topic/{slug}` → topic file; `kline://original/{agent}/{span}#L{line}` → the exact archived original message. Topic files list their sources as original references — resolve them the same way when details are needed.",
 	].join("\n");
 	sections.push(retrievalHint);
 	return sections.join("\n\n");
@@ -204,7 +204,11 @@ export async function runKlineCompaction(options: {
 	const store =
 		options.store ??
 		createKlineContextStore({
-			sessionId: options.context.conversationId,
+			// Key the store off the STABLE session id. `conversationId` is
+			// regenerated per run and per process by the conversation store,
+			// which would strand the thematic memory and orphan binding
+			// decisions on every new run / restart.
+			sessionId: options.context.sessionId ?? options.context.conversationId,
 			rootDir: options.klineRootDir,
 		});
 
@@ -324,7 +328,7 @@ export async function runKlineCompaction(options: {
 	let applyResult;
 	try {
 		applyResult = await store.thematic.applyExtraction({
-			sessionId: options.context.conversationId,
+			sessionId: options.context.sessionId ?? options.context.conversationId,
 			agentId: options.context.agentId,
 			spanId,
 			extraction,
@@ -373,7 +377,7 @@ export async function runKlineCompaction(options: {
 	void store.thematic
 		.appendMetrics({
 			ts: new Date().toISOString(),
-			sessionId: options.context.conversationId,
+			sessionId: options.context.sessionId ?? options.context.conversationId,
 			agentId: options.context.agentId,
 			spanId,
 			mode: options.context.mode,

@@ -30,6 +30,16 @@ export function createKlineContextStore(options: {
 	const thematic = new KlineThematicStore(rootDir, (refs) =>
 		originals.validateRefs(refs),
 	);
-	return { rootDir, originals, thematic };
+	return {
+		rootDir,
+		originals: {
+			persistMessages: (agentId, messages) =>
+				originals.persistMessages(agentId, messages),
+			validateRefs: (refs) => originals.validateRefs(refs),
+			resolveRef: (ref) => originals.resolveRef(ref),
+			readRecord: (ref) => originals.readRecord(ref),
+		},
+		thematic,
+	};
 }
 

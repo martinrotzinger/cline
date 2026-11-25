@@ -244,6 +244,7 @@ export function splitCoreSessionConfig(config: ClineCoreStartConfig): {
 							strategy: compaction.strategy,
 							preserveRecentTokens: compaction.preserveRecentTokens,
 							summarizer: compaction.summarizer,
+							...(compaction.kline ? { kline: compaction.kline } : {}),
 						},
 					}
 				: {}),

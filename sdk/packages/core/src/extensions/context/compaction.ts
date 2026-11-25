@@ -440,6 +440,9 @@ export function createContextCompactionPrepareTurn(
 		const compactionContext = {
 			agentId: context.agentId,
 			conversationId: context.conversationId,
+			// Stable across run resets / restarts — persistent side stores
+			// (kline) key off this, never off the per-run conversation id.
+			sessionId: config.sessionId,
 			parentAgentId: context.parentAgentId,
 			iteration: context.iteration,
 			messages: context.messages,

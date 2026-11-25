@@ -153,6 +153,9 @@ export interface KlineContextStore {
 		resolveRef(
 			ref: string,
 		): Promise<{ absolutePath: string; line: number } | undefined>;
+		readRecord(
+			ref: string,
+		): Promise<{ message: MessageWithMetadata; line: number } | undefined>;
 	};
 	readonly thematic: {
 		applyExtraction(input: {

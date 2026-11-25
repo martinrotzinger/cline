@@ -90,6 +90,12 @@ export interface CoreCompactionBudget {
 export interface CoreCompactionContext {
 	agentId: string;
 	conversationId: string;
+	/**
+	 * Stable session id (survives run resets and process restarts). Persistent
+	 * side data (e.g. the kline thematic store) must key off this, never off
+	 * `conversationId`, which is regenerated per run by the conversation store.
+	 */
+	sessionId?: string;
 	parentAgentId: string | null;
 	iteration: number;
 	messages: MessageWithMetadata[];
@@ -167,6 +173,13 @@ export interface CoreCompactionConfig {
 	 */
 	kline?: {
 		rootDir?: string;
+		/**
+		 * Token budget for the result envelope a subagent returns to its
+		 * parent via `spawn_agent`. The full subagent transcript stays in the
+		 * subagent's own artifacts; only a summary bounded by this budget
+		 * (plus references) enters the parent context. Default: 1_000 tokens.
+		 */
+		subagentResultMaxTokens?: number;
 	};
 	compact?: (
 		context: CoreCompactionContext,

@@ -12,6 +12,12 @@ import { Readable } from "node:stream";
 import type { AgentToolContext } from "@cline/shared";
 import { resolveExistingFilePath } from "@cline/shared/storage";
 import {
+	isKlineUri,
+	renderKlineOriginalLine,
+	resolveKlineRootForSession,
+	resolveKlineUri,
+} from "../../context/kline/uri-resolution";
+import {
 	TOOL_RESULT_CACHE_MISS,
 	ToolResultCache,
 } from "../../../session/services/tool-result-cache";
@@ -215,6 +221,45 @@ export function createFileReadExecutor(
 
 	return async (request: ReadFileRequest, context: AgentToolContext) => {
 		const { path: filePath, start_line, end_line } = request;
+		if (isKlineUri(filePath)) {
+			context.signal?.throwIfAborted();
+			const metadataRoot =
+				typeof context.metadata?.klineRootDir === "string"
+					? context.metadata.klineRootDir
+					: undefined;
+			const rootDir =
+				metadataRoot ??
+				(context.sessionId
+					? resolveKlineRootForSession(context.sessionId)
+					: undefined);
+			if (!rootDir) {
+				throw new Error(
+					`Cannot resolve ${filePath}: no kline session context available.`,
+				);
+			}
+			const resolution = resolveKlineUri(filePath, { rootDir });
+			if ("error" in resolution) {
+				throw new Error(resolution.error);
+			}
+			if (resolution.renderRecord) {
+				const raw = await fs.readFile(resolution.absolutePath, "utf8");
+				const lineText = raw.split("\n")[(resolution.startLine ?? 1) - 1] ?? "";
+				return readTextWindow(
+					Readable.from([renderKlineOriginalLine(lineText, filePath)]),
+					includeLineNumbers,
+					undefined,
+					undefined,
+					context.signal,
+				);
+			}
+			return readTextWindow(
+				createReadStream(resolution.absolutePath, { encoding }),
+				includeLineNumbers,
+				resolution.startLine ?? start_line,
+				resolution.endLine ?? end_line,
+				context.signal,
+			);
+		}
 		if (filePath.startsWith("cline://")) {
 			context.signal?.throwIfAborted();
 			const cache = context.metadata?.toolResultCache;
