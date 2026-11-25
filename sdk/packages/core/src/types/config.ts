@@ -154,13 +154,20 @@ export interface CoreCompactionSummarizerConfig {
 	maxOutputTokens?: number;
 }
 
-export type CoreCompactionStrategy = "basic" | "agentic";
+export type CoreCompactionStrategy = "basic" | "agentic" | "kline";
 
 export interface CoreCompactionConfig {
 	enabled?: boolean;
 	strategy?: CoreCompactionStrategy;
 	preserveRecentTokens?: number;
 	summarizer?: CoreCompactionSummarizerConfig;
+	/**
+	 * Kline-specific options. `rootDir` overrides where the thematic context
+	 * store lives; by default it is `{sessionDataDir}/{sessionId}/kline`.
+	 */
+	kline?: {
+		rootDir?: string;
+	};
 	compact?: (
 		context: CoreCompactionContext,
 	) =>

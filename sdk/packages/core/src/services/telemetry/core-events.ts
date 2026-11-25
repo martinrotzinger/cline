@@ -903,7 +903,7 @@ export function captureHookDiscovery(
  * - `custom`  — user-supplied `compaction.compact()` callback on
  *   `CoreSessionConfig`.
  */
-export type TelemetryCompactionStrategy = "basic" | "agentic" | "custom";
+export type TelemetryCompactionStrategy = "basic" | "agentic" | "kline" | "custom";
 
 /**
  * Trigger mode for a compaction attempt.

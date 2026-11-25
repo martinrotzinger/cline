@@ -23,6 +23,7 @@ import type {
 import type { ProviderConfig } from "../../types/provider-settings";
 import { runAgenticCompaction } from "./agentic-compaction";
 import { runBasicCompaction } from "./basic-compaction";
+import { runKlineCompaction } from "./kline-compaction";
 import {
 	COMPACTION_TRIGGER_RATIO,
 	createTokenEstimator,
@@ -183,6 +184,25 @@ const BUILTIN_COMPACTION_STRATEGIES = {
 			),
 			estimateMessageTokens,
 			logger,
+		}),
+	kline: ({
+		context,
+		providerConfig,
+		compaction,
+		estimateMessageTokens,
+		logger,
+	}) =>
+		runKlineCompaction({
+			context,
+			providerConfig,
+			summarizer: compaction?.summarizer,
+			preserveRecentTokens: Math.min(
+				compaction?.preserveRecentTokens ?? DEFAULT_PRESERVE_RECENT_TOKENS,
+				context.budget.messages.targetTokens,
+			),
+			estimateMessageTokens,
+			logger,
+			klineRootDir: compaction?.kline?.rootDir,
 		}),
 } satisfies Record<CoreCompactionStrategy, BuiltinCompactionStrategyRunner>;
 
@@ -570,13 +590,15 @@ export function createContextCompactionPrepareTurn(
 				} catch (error) {
 					threwDuringAgentic = true;
 					if (
-						strategy !== "agentic" ||
+						(strategy !== "agentic" && strategy !== "kline") ||
 						isCompactionCancellation(error, context.abortSignal)
 					) {
 						throw error;
 					}
 					config.logger?.log(
-						"Agentic compaction failed; falling back to basic compaction",
+						strategy === "kline"
+								? "Kline compaction failed; falling back to basic compaction"
+								: "Agentic compaction failed; falling back to basic compaction",
 						{
 							severity: "warn",
 							...describeCompactionError(error),
@@ -594,9 +616,11 @@ export function createContextCompactionPrepareTurn(
 				// declined agentic attempt, mirroring the throw-based fallback.
 				// The `threwDuringAgentic` guard avoids re-running basic when the
 				// catch above already handled the failure.
-				if (!threwDuringAgentic && strategy === "agentic" && !result?.messages) {
+				if (!threwDuringAgentic && !result?.messages && (strategy === "agentic" || strategy === "kline")) {
 					config.logger?.log(
-						"Agentic compaction declined; falling back to basic compaction",
+						strategy === "kline"
+								? "Kline compaction declined; falling back to basic compaction"
+								: "Agentic compaction declined; falling back to basic compaction",
 						{
 							severity: "warn",
 						},

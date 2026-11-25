@@ -15,7 +15,7 @@ export type CliAgentMode = AgentMode;
 export type CliReasoningEffort = NonNullable<
 	NonNullable<ProviderSettings["reasoning"]>["effort"]
 >;
-export type CliCompactionMode = "agentic" | "basic" | "off";
+export type CliCompactionMode = "agentic" | "basic" | "kline" | "off";
 
 export interface Config extends Omit<CoreSessionConfig, "apiKey" | "mode"> {
 	apiKey: string;

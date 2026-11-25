@@ -1,28 +1,31 @@
 import type { CliCompactionMode, Config } from "./types";
 
-export const CLI_COMPACTION_MODES = ["basic", "agentic", "off"] as const;
+export const CLI_COMPACTION_MODES = ["basic", "agentic", "kline", "off"] as const;
 
 export const DEFAULT_CLI_COMPACTION_MODE: Extract<
 	CliCompactionMode,
-	"agentic" | "basic"
+	"agentic" | "basic" | "kline"
 > = "agentic";
 
 const CLI_COMPACTION_MODE_ALIASES: Record<string, CliCompactionMode> = {
 	agentic: "agentic",
 	basic: "basic",
+	kline: "kline",
 	off: "off",
 };
 
 const CLI_COMPACTION_MODE_LABELS = {
 	agentic: "LLM",
 	basic: "Truncation",
+	kline: "Kline",
 	off: "Off",
 } as const satisfies Record<CliCompactionMode, string>;
 
 export const CLI_COMPACTION_MODE_OPTION_DESCRIPTION =
-	"Context compaction mode: agentic|basic|off (default: agentic)";
+	"Context compaction mode: agentic|basic|kline|off (default: agentic)";
 
-export const CLI_COMPACTION_MODE_EXPECTED_TEXT = '"agentic", "basic", or "off"';
+export const CLI_COMPACTION_MODE_EXPECTED_TEXT =
+	'"agentic", "basic", "kline", or "off"';
 
 export function parseCliCompactionMode(
 	value: string,
