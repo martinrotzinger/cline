@@ -30,3 +30,16 @@ export type {
 	SubAgentEndContext,
 	SubAgentStartContext,
 } from "./spawn-agent-tool";
+export {
+	type SubAgentResultBudget,
+	type SubAgentResultEnvelope,
+	clampSummaryToBudget,
+	createKlineSubAgentConsolidator,
+	type SubAgentResultEnvelopeWithOutcome,
+	DEFAULT_SUBAGENT_RESULT_MAX_TOKENS,
+	envelopeStatusFromFinishReason,
+	extractOpenQuestions,
+	resolveSubAgentResultBudget,
+	buildSubAgentResultEnvelope,
+	type BuildSubAgentResultEnvelopeInput,
+} from "./subagent-result";

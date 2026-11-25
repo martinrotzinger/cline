@@ -81,19 +81,24 @@ describe("createSpawnAgentTool", () => {
 			onSubAgentStart,
 			onSubAgentEnd,
 		});
-		const result = await createUxVerifierTool(spawn).execute(input, {
+		const result = (await createUxVerifierTool(spawn).execute(input, {
 			agentId: "lead",
 			iteration: 1,
 			signal: controller.signal,
-		});
+		})) as { text?: string; usage?: unknown };
+		const envelope = JSON.parse(result?.text ?? "{}") as {
+			summary: string;
+		};
+		// The worker's observations reach the parent as the bounded envelope
+		// summary; the full text stays in the worker's artifacts.
+		expect(envelope.summary).toBe(observations);
 		expect(result).toMatchObject({
-			text: observations,
 			usage: { inputTokens: 11, outputTokens: 7 },
 		});
 		expect(runMock).toHaveBeenCalledWith(JSON.stringify(input));
 		expect(agentConstructorSpy).toHaveBeenCalledWith(
 			expect.objectContaining({
-				systemPrompt: UX_VERIFIER_INSTRUCTIONS,
+				systemPrompt: expect.stringContaining(UX_VERIFIER_INSTRUCTIONS),
 				parentAgentId: "lead",
 				abortSignal: controller.signal,
 			}),
@@ -152,8 +157,15 @@ describe("createSpawnAgentTool", () => {
 		expect(runMock).toHaveBeenCalledWith("Do delegated work");
 		expect(onSubAgentStart).toHaveBeenCalledTimes(1);
 		expect(onSubAgentEnd).toHaveBeenCalledTimes(1);
-		expect(output).toEqual({
-			text: "sub-agent result",
+		// The parent receives the bounded envelope, not the raw result text.
+		const outputEnvelope = JSON.parse(
+			(output as { text: string }).text,
+		) as { summary: string; status: string };
+		expect(outputEnvelope).toMatchObject({
+			summary: "sub-agent result",
+			status: "incomplete", // mock finishReason "completed" is not a model finish reason
+		});
+		expect(output).toMatchObject({
 			iterations: 2,
 			finishReason: "completed",
 			usage: {
@@ -386,7 +398,16 @@ describe("createSpawnAgentTool", () => {
 
 		expect(agentConstructorSpy).toHaveBeenCalledWith(
 			expect.objectContaining({
-				systemPrompt: inputSystemPrompt,
+				// Workspace metadata is not duplicated; the result contract is
+				// appended after the (deduplicated) prompt.
+				systemPrompt: expect.stringContaining(inputSystemPrompt),
+			}),
+		);
+		expect(agentConstructorSpy).toHaveBeenCalledWith(
+			expect.not.objectContaining({
+				systemPrompt: expect.stringContaining(
+					`${inputSystemPrompt}${inputSystemPrompt}`,
+				),
 			}),
 		);
 	});

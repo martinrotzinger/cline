@@ -10,6 +10,8 @@ import type {
 	SubAgentStartContext,
 } from "../../../extensions/tools/team";
 import { createSpawnAgentTool } from "../../../extensions/tools/team";
+import { createKlineContextStore } from "../../../extensions/context/kline/kline-store";
+import { createKlineSubAgentConsolidator } from "../../../extensions/tools/team/subagent-result";
 import { buildTelemetryAgentIdentity } from "../../../services/agent-events";
 import { filterDisabledTools } from "../../../services/global-settings";
 import {
@@ -183,6 +185,28 @@ export function createSessionSpawnTool(
 			updateConnectionDefaults: () => {},
 		},
 		createSubAgentTools,
+		// M2 containment + controlled consolidation (only with kline enabled):
+		// the parent receives a bounded envelope; the full subagent result is
+		// archived in the session's kline store and consolidated into the
+		// thematic memory via the validated applyExtraction path.
+		resultMaxTokens: config.compaction?.kline?.subagentResultMaxTokens,
+		consolidatorFactory:
+			config.compaction?.enabled === true &&
+			config.compaction?.strategy === "kline"
+				? ({ subAgentId, conversationId, parentAgentId }) =>
+						createKlineSubAgentConsolidator({
+							store: createKlineContextStore({
+								sessionId: rootSessionId,
+								...(config.compaction?.kline?.rootDir
+									? { rootDir: config.compaction.kline.rootDir }
+									: {}),
+							}),
+							sessionId: rootSessionId,
+							parentAgentId,
+							subAgentId,
+							conversationId,
+						})
+				: undefined,
 		...lifecycle,
 	}) as AgentTool;
 }

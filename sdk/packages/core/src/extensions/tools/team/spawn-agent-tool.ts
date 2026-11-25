@@ -23,6 +23,12 @@ import {
 	createDelegatedAgent,
 	type DelegatedAgentConfigProvider,
 } from "./delegated-agent";
+import {
+	buildSubAgentResultEnvelope,
+	resolveSubAgentResultBudget,
+	type BuildSubAgentResultEnvelopeInput,
+	type SubAgentResultEnvelope,
+} from "./subagent-result";
 
 type AgentExtension = NonNullable<AgentConfig["extensions"]>[number];
 type AgentFinishReason = AgentResult["finishReason"];
@@ -37,6 +43,11 @@ export const SpawnAgentInputSchema = z.object({
 export type SpawnAgentInput = z.infer<typeof SpawnAgentInputSchema>;
 
 export interface SpawnAgentOutput {
+	/**
+	 * The parent-facing result: a bounded JSON result envelope
+	 * (SubAgentResultEnvelope). The subagent's full transcript and final
+	 * result stay in its own artifacts — referenced from the envelope.
+	 */
 	text: string;
 	iterations: number;
 	finishReason: AgentFinishReason;
@@ -44,6 +55,8 @@ export interface SpawnAgentOutput {
 		inputTokens: number;
 		outputTokens: number;
 	};
+	/** Structured envelope (same content as `text`). */
+	envelope?: SubAgentResultEnvelope;
 }
 
 export interface SubAgentStartContext {
@@ -109,6 +122,24 @@ export interface SpawnAgentToolConfig {
 	 */
 	logger?: BasicLogger;
 	telemetry?: ITelemetryService;
+	/**
+	 * Token budget for the result envelope returned to the parent
+	 * (default 1_000). The subagent's full result never crosses the parent
+	 * boundary; only the envelope does. See `SubAgentResultEnvelope`.
+	 */
+	resultMaxTokens?: number;
+	/**
+	 * Factory for an optional kline consolidator, invoked once per successful
+	 * run with the subagent identity. Return undefined to skip consolidation
+	 * (e.g. when the kline strategy is not enabled). Failures inside the
+	 * consolidator never fail the tool — they become envelope warnings.
+	 */
+	consolidatorFactory?: (input: {
+		subAgentId: string;
+		conversationId: string;
+		parentAgentId: string;
+		task: string;
+	}) => BuildSubAgentResultEnvelopeInput["consolidator"] | undefined;
 }
 
 /**
@@ -157,14 +188,30 @@ export function createSpawnAgentTool(
 			}
 			try {
 				const result = await subAgent.run(input.task);
+				// Containment: the parent receives ONLY the bounded envelope.
+				// The full result text was processed inside the subagent's own
+				// context and stays in its artifacts.
+				const { envelope } = await buildSubAgentResultEnvelope({
+					task: input.task,
+					resultText: result.text,
+					finishReason: result.finishReason,
+					budget: resolveSubAgentResultBudget(config.resultMaxTokens),
+					consolidator: config.consolidatorFactory?.({
+						subAgentId,
+						conversationId,
+						parentAgentId,
+						task: input.task,
+					}),
+				});
 				const output: SpawnAgentOutput = {
-					text: result.text,
+					text: JSON.stringify(envelope),
 					iterations: result.iterations,
 					finishReason: result.finishReason,
 					usage: {
 						inputTokens: result.usage.inputTokens,
 						outputTokens: result.usage.outputTokens,
 					},
+					envelope,
 				};
 				if (config.onSubAgentEnd) {
 					try {
