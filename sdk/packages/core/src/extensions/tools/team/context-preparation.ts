@@ -526,6 +526,11 @@ export interface RunContextPreparationOptions {
 	/** Deterministic approval/permission constraints text. */
 	approvalConstraints?: string;
 	mode?: ContextPreparationMode;
+	/** Invoked once the context agent runtime exists (ids for observers). */
+	onAgentStarted?: (ids: {
+		subAgentId: string;
+		conversationId: string;
+	}) => void;
 }
 
 /**
@@ -588,6 +593,16 @@ export async function runContextPreparation(
 		role: "context",
 	});
 	const conversationId = agent.getConversationId();
+	if (options.onAgentStarted) {
+		try {
+			options.onAgentStarted({
+				subAgentId: agent.getAgentId(),
+				conversationId,
+			});
+		} catch {
+			// Best-effort observer callback.
+		}
+	}
 	try {
 		const result = await agent.run(
 			buildContextAgentTask({

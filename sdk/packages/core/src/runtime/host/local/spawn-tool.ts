@@ -232,6 +232,7 @@ export function createSessionSpawnTool(
 					parentAgentId: context.agentId,
 					abortSignal: context.signal,
 					onEvent: lifecycle.onSubAgentEvent,
+					lifecycle,
 					mode: config.compaction?.kline?.contextPreparation ?? "package",
 				})
 			: undefined,
@@ -250,6 +251,10 @@ async function runSessionContextPreparation(input: {
 	parentAgentId: string;
 	abortSignal?: AbortSignal;
 	onEvent: (event: AgentEvent) => void;
+	lifecycle: Pick<
+		SessionSubAgentLifecycleCallbacks,
+		"onSubAgentStart" | "onSubAgentEnd"
+	>;
 	mode: "package" | "self-retrieval";
 }): Promise<PreparedWorkerContext | undefined> {
 	const { config, rootSessionId } = input;
@@ -278,6 +283,16 @@ async function runSessionContextPreparation(input: {
 				["read_files", "search_codebase"].includes(tool.name),
 			)
 		: [];
+	// Observability (M3.3): run the context agent through the same lifecycle
+	// path as workers (telemetry + handleSubAgentStart/End persistence) so it
+	// is visible in the existing subagent UI instead of an invisible step.
+	const lifecycleInput = {
+		systemPrompt:
+			"Context preparation agent: assembles the context package for a delegated task.",
+		task: input.task,
+	} as import("../../../extensions/tools/team/spawn-agent-tool").SpawnAgentInput;
+	let contextSubAgentId: string | undefined;
+	let contextConversationId: string | undefined;
 	const outcome = await runContextPreparation({
 		task: input.task,
 		parentTaskId: rootSessionId,
@@ -292,7 +307,57 @@ async function runSessionContextPreparation(input: {
 		onEvent: input.onEvent,
 		approvalConstraints: buildApprovalConstraintsText(),
 		mode: input.mode,
+		onAgentStarted: (ids) => {
+			contextSubAgentId = ids.subAgentId;
+			contextConversationId = ids.conversationId;
+			try {
+				input.lifecycle.onSubAgentStart({
+					subAgentId: ids.subAgentId,
+					conversationId: ids.conversationId,
+					parentAgentId: input.parentAgentId,
+					input: lifecycleInput,
+					role: "context",
+				});
+			} catch {
+				// Observability must never break preparation.
+			}
+		},
 	});
+	// Mirror the worker lifecycle for the context agent (end event).
+	if (contextSubAgentId && contextConversationId) {
+		try {
+			input.lifecycle.onSubAgentEnd({
+				subAgentId: contextSubAgentId,
+				conversationId: contextConversationId,
+				parentAgentId: input.parentAgentId,
+				input: lifecycleInput,
+				role: "context",
+				...(outcome.status === "failed"
+					? { error: new Error(outcome.error ?? "context preparation failed") }
+					: {}),
+				result: {
+					text:
+						outcome.status === "completed"
+							? `context package ${outcome.package?.taskId ?? ""} prepared`
+							: `context preparation failed: ${outcome.error ?? "unknown"}`,
+					iterations: 0,
+					finishReason: outcome.status === "completed" ? "completed" : "error",
+					usage: {
+						inputTokens: outcome.usage?.inputTokens ?? 0,
+						outputTokens: outcome.usage?.outputTokens ?? 0,
+					},
+					contextPreparation: {
+						status: outcome.status,
+						mode: outcome.mode,
+						packageId: outcome.package?.taskId,
+						warnings: outcome.warnings,
+					},
+				},
+			});
+		} catch {
+			// Observability must never break preparation.
+		}
+	}
 	if (outcome.status === "completed" && outcome.package) {
 		return {
 			workerTask: renderContextPackageForWorker(outcome.package),
