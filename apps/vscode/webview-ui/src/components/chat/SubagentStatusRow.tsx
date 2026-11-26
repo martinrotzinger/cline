@@ -17,6 +17,7 @@ import {
 } from "lucide-react"
 import { useEffect, useMemo, useRef, useState } from "react"
 import MarkdownBlock from "../common/MarkdownBlock"
+import SubagentDetailView from "./SubagentDetailView"
 
 interface SubagentStatusRowProps {
 	message: ClineMessage
@@ -149,7 +150,7 @@ function SubagentPromptText({ prompt, isExpanded, onShowMore }: SubagentPromptTe
 		observer.observe(element)
 
 		return () => observer.disconnect()
-	}, [prompt, isExpanded])
+	}, [isExpanded])
 
 	return (
 		<div className="relative">
@@ -180,6 +181,9 @@ function SubagentPromptText({ prompt, isExpanded, onShowMore }: SubagentPromptTe
 export default function SubagentStatusRow({ message, isLast, lastModifiedMessage }: SubagentStatusRowProps) {
 	const [expandedItems, setExpandedItems] = useState<Record<number, boolean>>({})
 	const [expandedPrompts, setExpandedPrompts] = useState<Record<number, boolean>>({})
+	// M3.2: which item's inspector (transcript/memory/actions) is open —
+	// item index for the worker, `context:<index>` for its context agent.
+	const [inspectIndex, setInspectIndex] = useState<number | `context:${number}` | undefined>(undefined)
 	const data = useMemo(() => parseSubagentRowData(message), [message])
 
 	if (!data) {
@@ -275,6 +279,61 @@ export default function SubagentStatusRow({ message, isLast, lastModifiedMessage
 							)}
 							{isExpanded && entry.error && entry.status === "failed" && (
 								<div className="mt-2 text-xs text-error whitespace-pre-wrap break-words">{entry.error}</div>
+							)}
+							{shouldShowStats && entry.subAgentId && (
+								<div className="mt-1 flex items-center gap-2 flex-wrap">
+									<button
+										aria-label={
+											inspectIndex === entry.index ? "Hide subagent inspector" : "Open subagent inspector"
+										}
+										className="text-[11px] opacity-80 flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer text-left text-foreground"
+										onClick={() =>
+											setInspectIndex((prev) => (prev === entry.index ? undefined : entry.index))
+										}
+										type="button">
+										{inspectIndex === entry.index ? (
+											<ChevronDownIcon className="size-2 shrink-0" />
+										) : (
+											<ChevronRightIcon className="size-2 shrink-0" />
+										)}
+										<span className="shrink-0">
+											{inspectIndex === entry.index ? "Hide inspector" : "Inspect"}
+										</span>
+									</button>
+									{entry.role && <span className="text-[10px] opacity-50">({entry.role})</span>}
+									{entry.contextSubAgentId && (
+										<button
+											aria-label={
+												inspectIndex === `context:${entry.index}`
+													? "Hide context agent inspector"
+													: "Open context agent inspector"
+											}
+											className="text-[11px] opacity-80 flex items-center gap-1 bg-transparent border-0 p-0 cursor-pointer text-left text-foreground"
+											onClick={() =>
+												setInspectIndex((prev) =>
+													prev === `context:${entry.index}` ? undefined : `context:${entry.index}`,
+												)
+											}
+											type="button">
+											{inspectIndex === `context:${entry.index}` ? (
+												<ChevronDownIcon className="size-2 shrink-0" />
+											) : (
+												<ChevronRightIcon className="size-2 shrink-0" />
+											)}
+											<span className="shrink-0">
+												{inspectIndex === `context:${entry.index}`
+													? "Hide context agent"
+													: "Inspect context agent"}
+											</span>
+										</button>
+									)}
+								</div>
+							)}
+							{shouldShowStats && inspectIndex === entry.index && entry.subAgentId && (
+								<SubagentDetailView running={displayStatus === "running"} subAgentId={entry.subAgentId} />
+							)}
+							{shouldShowStats && inspectIndex === `context:${entry.index}` && entry.contextSubAgentId && (
+								<SubagentDetailView running={displayStatus === "running"} subAgentId={entry.contextSubAgentId} />
 							)}
 						</div>
 					)
