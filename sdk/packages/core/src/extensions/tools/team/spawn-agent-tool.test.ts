@@ -89,8 +89,8 @@ describe("createSpawnAgentTool", () => {
 		const envelope = JSON.parse(result?.text ?? "{}") as {
 			summary: string;
 		};
-		// The worker's observations reach the parent as the bounded envelope
-		// summary; the full text stays in the worker's artifacts.
+		// The worker's observations reach the parent as the envelope summary —
+		// returned in full, with references pointing at the archived details.
 		expect(envelope.summary).toBe(observations);
 		expect(result).toMatchObject({
 			usage: { inputTokens: 11, outputTokens: 7 },
@@ -141,6 +141,9 @@ describe("createSpawnAgentTool", () => {
 			onSubAgentEnd,
 		});
 
+		// Protocol-level guard for oversized single results (never silent).
+		expect(tool.resultPolicy).toBe("cache-oversized");
+
 		const output = await tool.execute(
 			{
 				systemPrompt: "You are focused",
@@ -157,7 +160,8 @@ describe("createSpawnAgentTool", () => {
 		expect(runMock).toHaveBeenCalledWith("Do delegated work");
 		expect(onSubAgentStart).toHaveBeenCalledTimes(1);
 		expect(onSubAgentEnd).toHaveBeenCalledTimes(1);
-		// The parent receives the bounded envelope, not the raw result text.
+		// The parent receives the result envelope — the complete report plus
+		// resolvable references (not a clamped excerpt).
 		const outputEnvelope = JSON.parse(
 			(output as { text: string }).text,
 		) as { summary: string; status: string };

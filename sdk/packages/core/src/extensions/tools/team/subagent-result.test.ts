@@ -1,6 +1,10 @@
 /**
- * M2 tests: bounded subagent result envelopes (parent containment) and the
- * controlled consolidation into the shared thematic memory.
+ * M3 tests: no artificial result limits — summarize, don't truncate.
+ *
+ * The envelope carries the subagent's complete self-authored report (no
+ * token budget anywhere in the pipeline), every non-inlined detail stays
+ * recoverable through persistent references, and the store's only remaining
+ * text boundary is explicitly marked (never silent).
  */
 
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -12,13 +16,12 @@ import {
 	consolidateSubAgentResult,
 	buildSubAgentTopicSlug,
 } from "../../context/kline/subagent-consolidation";
+import { KLINE_LIMITS } from "../../context/kline/thematic-store";
 import {
 	buildSubAgentResultEnvelope,
-	clampSummaryToBudget,
-	DEFAULT_SUBAGENT_RESULT_MAX_TOKENS,
 	envelopeStatusFromFinishReason,
 	extractOpenQuestions,
-	resolveSubAgentResultBudget,
+	subagentRunTruncated,
 } from "./subagent-result";
 
 let rootDir: string;
@@ -31,38 +34,56 @@ afterEach(async () => {
 	await rm(rootDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
-const FIFTY_K_CHARS = "log line: frame dropped\n".repeat(2_300); // ≈ 50k tokens
+const FIFTY_K_CHARS = `log line: frame dropped\n`.repeat(2_300); // ≈ 12.5k tokens
 
-describe("SubAgentResultEnvelope (B2/B5 containment)", () => {
-	it("clamps a 50k-token result to the default 1k-token budget and flags truncation", async () => {
+describe("SubAgentResultEnvelope (M3: no artificial limits)", () => {
+	it("returns an extensive subagent summary verbatim — never clamped", async () => {
+		const resultText = `completed\n${FIFTY_K_CHARS}\nRoot cause: bandwidth saturation.`;
 		const { envelope } = await buildSubAgentResultEnvelope({
 			task: "analyze camera failure",
-			resultText: `completed\n${FIFTY_K_CHARS}`,
+			resultText,
 			finishReason: "stop",
-			budget: resolveSubAgentResultBudget(undefined),
 		});
 		expect(envelope.status).toBe("completed");
-		expect(envelope.summary.length).toBeLessThanOrEqual(
-			DEFAULT_SUBAGENT_RESULT_MAX_TOKENS * 4,
-		);
-		expect(envelope.truncated).toBe(true);
-		expect(JSON.stringify(envelope).length).toBeLessThan(
-			DEFAULT_SUBAGENT_RESULT_MAX_TOKENS * 4 * 1.5,
-		);
+		// The complete report crosses the parent boundary — no "..." and no
+		// budget-derived length ceiling anywhere.
+		expect(envelope.summary).toBe(resultText);
+		expect(envelope.summary).toContain("Root cause: bandwidth saturation.");
+		expect(envelope.truncated).toBe(false);
 	});
 
-	it("respects a custom budget and passes through short summaries verbatim", async () => {
+	it("preserves the report's structure (no whitespace collapse)", async () => {
+		const report = [
+			"completed",
+			"",
+			"## Findings",
+			"- capture queue stalls at 4K",
+			"- per-NIC queues restore throughput",
+			"",
+			"OPEN QUESTIONS: which NIC driver version?",
+		].join("\n");
 		const { envelope } = await buildSubAgentResultEnvelope({
 			task: "t",
-			resultText:
-				"The capture failure is caused by concurrent bandwidth saturation.",
+			resultText: report,
 			finishReason: "stop",
-			budget: resolveSubAgentResultBudget(64),
 		});
-		expect(envelope.truncated).toBe(false);
-		expect(envelope.summary).toBe(
-			"The capture failure is caused by concurrent bandwidth saturation.",
-		);
+		expect(envelope.summary).toBe(report);
+		expect(envelope.summary).toContain("## Findings");
+		expect(envelope.open_questions).toEqual(["which NIC driver version?"]);
+	});
+
+	it("flags truncation only when the subagent's own run was cut off", async () => {
+		const { envelope } = await buildSubAgentResultEnvelope({
+			task: "t",
+			resultText: "partial report",
+			finishReason: "max-tokens",
+		});
+		// Fact about the run, never an artifact of our post-processing.
+		expect(envelope.truncated).toBe(true);
+		expect(envelope.summary).toBe("partial report");
+		expect(subagentRunTruncated("max-tokens")).toBe(true);
+		expect(subagentRunTruncated("stop")).toBe(false);
+		expect(subagentRunTruncated(undefined)).toBe(false);
 	});
 
 	it("maps finish reasons to envelope status", () => {
@@ -72,11 +93,15 @@ describe("SubAgentResultEnvelope (B2/B5 containment)", () => {
 		expect(envelopeStatusFromFinishReason(undefined)).toBe("incomplete");
 	});
 
-	it("collects OPEN QUESTION markers into open_questions", () => {
+	it("collects every OPEN QUESTION marker, uncut", () => {
 		const questions = extractOpenQuestions(
-			"done.\nOPEN QUESTIONS: which NIC driver version?\nopen question: is 4K required?\nOPEN QUESTION: also this one",
+			Array.from(
+				{ length: 8 },
+				(_, i) => `OPEN QUESTION: question ${i} ${"detail ".repeat(120)}`,
+			).join("\n"),
 		);
-		expect(questions).toHaveLength(3);
+		expect(questions).toHaveLength(8);
+		expect(questions[7]).toContain("question 7");
 	});
 
 	it("never lets consolidation failure break the envelope", async () => {
@@ -84,7 +109,6 @@ describe("SubAgentResultEnvelope (B2/B5 containment)", () => {
 			task: "t",
 			resultText: "short result",
 			finishReason: "stop",
-			budget: resolveSubAgentResultBudget(100),
 			consolidator: async () => {
 				throw new Error("store exploded");
 			},
@@ -94,8 +118,8 @@ describe("SubAgentResultEnvelope (B2/B5 containment)", () => {
 	});
 });
 
-describe("consolidateSubAgentResult (B4 controlled handover)", () => {
-	it("persists the full result as an artifact and consolidates a finding with a valid source ref", async () => {
+describe("consolidateSubAgentResult (M3: preserve the details)", () => {
+	it("keeps the full result byte-identical and consolidates the complete summary", async () => {
 		const sessionId = "session-alpha";
 		const store = createKlineContextStore({
 			sessionId,
@@ -105,6 +129,19 @@ describe("consolidateSubAgentResult (B4 controlled handover)", () => {
 			sessionId,
 			rootDir: join(rootDir, "kline"),
 		});
+		// A large but structured summary — bigger than the old 1.5k entry cap,
+		// well inside the store boundary — must survive consolidation uncut.
+		const summary = [
+			"completed",
+			"",
+			"## Findings",
+			...Array.from(
+				{ length: 60 },
+				(_, i) => `- finding ${i}: ${"measured detail ".repeat(8)}`,
+			),
+			"",
+			"Root cause: bandwidth saturation.",
+		].join("\n");
 		const outcome = await consolidateSubAgentResult({
 			store,
 			sessionId,
@@ -112,8 +149,8 @@ describe("consolidateSubAgentResult (B4 controlled handover)", () => {
 			subAgentId: "sub-1",
 			conversationId: "conv_sub_1",
 			task: "investigate camera capture failure",
-			resultText: `${FIFTY_K_CHARS}\nRoot cause: bandwidth saturation.`,
-			usage: { inputTokens: 51_000, outputTokens: 900 },
+			resultText: summary,
+			usage: { inputTokens: 9_000, outputTokens: 900 },
 			finishReason: "stop",
 		});
 		expect(outcome.ok).toBe(true);
@@ -128,26 +165,73 @@ describe("consolidateSubAgentResult (B4 controlled handover)", () => {
 		const record = await parentStore.originals.readRecord(
 			outcome.artifactRef ?? "",
 		);
-		expect(typeof record?.message.content).toBe("string");
-		expect(record?.message.content as string).toContain(
-			"Root cause: bandwidth saturation.",
-		);
-		expect(record?.message.content as string).toContain("frame dropped");
-		expect((record?.message.metadata as Record<string, unknown>).kind).toBe(
-			"subagent_result",
-		);
+		expect(record?.message.content).toBe(summary);
 
-		// The parent's thematic index lists the subagent topic; the 50k-token
-		// dump did NOT enter the thematic memory — only the capped finding.
-		const topicIndex = await parentStore.thematic.readTopicIndex();
-		expect(topicIndex).toContain(
-			buildSubAgentTopicSlug("investigate camera capture failure"),
-		);
+		// The consolidated entry carries the COMPLETE summary (no 1.5k cap)
+		// plus an explicit pointer to the archived full result.
 		const state = JSON.parse(
 			await readFile(join(rootDir, "kline/context/state.json"), "utf8"),
 		) as { topics: Record<string, { entries: { text: string }[] }> };
 		const entry = Object.values(state.topics)[0]?.entries[0];
-		expect(entry?.text.length).toBeLessThanOrEqual(1_600);
+		expect(entry?.text).toContain("Root cause: bandwidth saturation.");
+		expect(entry?.text).toContain("finding 59");
+		expect(entry?.text).toContain(
+			`[Full archived result: ${outcome.artifactRef}]`,
+		);
+		expect(entry?.text.length).toBeGreaterThan(3_000);
+		expect(entry?.text.length).toBeLessThanOrEqual(
+			KLINE_LIMITS.maxEntryTextChars,
+		);
+	});
+
+	it("handles an unusually large result without silent loss", async () => {
+		const sessionId = "session-beta";
+		const store = createKlineContextStore({
+			sessionId,
+			rootDir: join(rootDir, "kline"),
+		});
+		const START = "START-OF-HUGE-REPORT";
+		const END = "END-OF-HUGE-REPORT tail detail survives";
+		const huge = `${START}\n${"analysis line with measurements\n".repeat(4_000)}\n${END}`;
+		const outcome = await consolidateSubAgentResult({
+			store,
+			sessionId,
+			parentAgentId: "lead",
+			subAgentId: "sub-huge",
+			task: "massive analysis",
+			resultText: huge,
+		});
+		expect(outcome.ok).toBe(true);
+
+		// The envelope carries the complete report…
+		const { envelope } = await buildSubAgentResultEnvelope({
+			task: "massive analysis",
+			resultText: huge,
+			finishReason: "stop",
+			consolidator: () => Promise.resolve(outcome),
+		});
+		expect(envelope.summary).toBe(huge);
+		expect(envelope.artifacts).toContain(outcome.artifactRef);
+
+		// …the archived original is byte-identical (start AND end present)…
+		const record = await store.originals.readRecord(outcome.artifactRef ?? "");
+		expect(record?.message.content).toBe(huge);
+
+		// …and the store's text boundary, if it applies, is explicit — never a
+		// silent cut. The entry keeps the head plus the condensed marker.
+		const state = JSON.parse(
+			await readFile(join(rootDir, "kline/context/state.json"), "utf8"),
+		) as {
+			topics: Record<
+				string,
+				{ entries: { text: string; sources: string[] }[] }
+			>;
+		};
+		const entry = Object.values(state.topics)[0]?.entries[0];
+		expect(entry?.text).toContain(START);
+		expect(entry?.text).toContain("condensed at store limit");
+		// Source ref on the entry still resolves to the full text.
+		expect(entry?.sources).toContain(outcome.artifactRef);
 	});
 
 	it("survives a locked store (artifact persists, consolidation warns)", async () => {
@@ -180,7 +264,6 @@ describe("consolidateSubAgentResult (B4 controlled handover)", () => {
 				task: "another task",
 				resultText: "result while locked",
 				finishReason: "stop",
-				budget: resolveSubAgentResultBudget(100),
 				consolidator: () => Promise.resolve(outcome),
 			});
 			expect(envelope.artifacts).toContain(outcome.artifactRef);
@@ -235,22 +318,5 @@ describe("consolidateSubAgentResult (B4 controlled handover)", () => {
 		expect(outcome.ok).toBe(false);
 		expect(outcome.artifactRef).toBeUndefined();
 		expect(outcome.warning).toContain("empty");
-	});
-});
-
-describe("clampSummaryToBudget", () => {
-	it("uses 4 chars per token and never returns an unbounded string", () => {
-		expect(clampSummaryToBudget("a".repeat(10), { maxTokens: 2 })).toEqual({
-			summary: expect.stringContaining("..."),
-			truncated: true,
-		});
-		expect(clampSummaryToBudget("hello", { maxTokens: 100 })).toEqual({
-			summary: "hello",
-			truncated: false,
-		});
-		expect(clampSummaryToBudget("   x\n y  ", { maxTokens: 10 })).toEqual({
-			summary: "x y",
-			truncated: false,
-		});
 	});
 });

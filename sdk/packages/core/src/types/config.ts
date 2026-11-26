@@ -173,13 +173,6 @@ export interface CoreCompactionConfig {
 	 */
 	kline?: {
 		rootDir?: string;
-		/**
-		 * Token budget for the result envelope a subagent returns to its
-		 * parent via `spawn_agent`. The full subagent transcript stays in the
-		 * subagent's own artifacts; only a summary bounded by this budget
-		 * (plus references) enters the parent context. Default: 1_000 tokens.
-		 */
-		subagentResultMaxTokens?: number;
 	};
 	compact?: (
 		context: CoreCompactionContext,

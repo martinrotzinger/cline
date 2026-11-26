@@ -25,7 +25,6 @@ import {
 } from "./delegated-agent";
 import {
 	buildSubAgentResultEnvelope,
-	resolveSubAgentResultBudget,
 	type BuildSubAgentResultEnvelopeInput,
 	type SubAgentResultEnvelope,
 } from "./subagent-result";
@@ -44,9 +43,10 @@ export type SpawnAgentInput = z.infer<typeof SpawnAgentInputSchema>;
 
 export interface SpawnAgentOutput {
 	/**
-	 * The parent-facing result: a bounded JSON result envelope
-	 * (SubAgentResultEnvelope). The subagent's full transcript and final
-	 * result stay in its own artifacts — referenced from the envelope.
+	 * The parent-facing result: a JSON result envelope
+	 * (SubAgentResultEnvelope) carrying the subagent's complete report plus
+	 * resolvable references. Oversized single results are bounded at the
+	 * protocol layer by the cache-oversized result policy — never silently.
 	 */
 	text: string;
 	iterations: number;
@@ -123,12 +123,6 @@ export interface SpawnAgentToolConfig {
 	logger?: BasicLogger;
 	telemetry?: ITelemetryService;
 	/**
-	 * Token budget for the result envelope returned to the parent
-	 * (default 1_000). The subagent's full result never crosses the parent
-	 * boundary; only the envelope does. See `SubAgentResultEnvelope`.
-	 */
-	resultMaxTokens?: number;
-	/**
 	 * Factory for an optional kline consolidator, invoked once per successful
 	 * run with the subagent identity. Return undefined to skip consolidation
 	 * (e.g. when the kline strategy is not enabled). Failures inside the
@@ -151,6 +145,12 @@ export function createSpawnAgentTool(
 	return createTool<SpawnAgentInput, SpawnAgentOutput>({
 		name: "spawn_agent",
 		executionMode: "parallel",
+		// Protocol-level context-window guard, not an information limit: if a
+		// single result is oversized, the core sends the model a bounded,
+		// explicitly marked preview plus a reloadable cline://cache/... URI,
+		// while the full result stays in conversation history (for kline
+		// compaction to consolidate) and remains recoverable via read_files.
+		resultPolicy: "cache-oversized",
 		description: `Spawn a sub-agent with custom instructions for a specialized task. Waits for the sub-agent to finish and returns its result before your next step.`,
 		inputSchema: zodToJsonSchema(SpawnAgentInputSchema),
 		execute: async (input, context) => {
@@ -188,14 +188,16 @@ export function createSpawnAgentTool(
 			}
 			try {
 				const result = await subAgent.run(input.task);
-				// Containment: the parent receives ONLY the bounded envelope.
-				// The full result text was processed inside the subagent's own
-				// context and stays in its artifacts.
+				// The parent receives the result envelope: the subagent's
+				// complete self-authored report plus resolvable references.
+				// Nothing is clamped here; oversized single results are handled
+				// by the cache-oversized result policy at the protocol layer,
+				// and older summaries are consolidated by the regular kline
+				// compaction once the context threshold is reached.
 				const { envelope } = await buildSubAgentResultEnvelope({
 					task: input.task,
 					resultText: result.text,
 					finishReason: result.finishReason,
-					budget: resolveSubAgentResultBudget(config.resultMaxTokens),
 					consolidator: config.consolidatorFactory?.({
 						subAgentId,
 						conversationId,

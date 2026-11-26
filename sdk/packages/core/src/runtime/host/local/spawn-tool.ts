@@ -185,11 +185,12 @@ export function createSessionSpawnTool(
 			updateConnectionDefaults: () => {},
 		},
 		createSubAgentTools,
-		// M2 containment + controlled consolidation (only with kline enabled):
-		// the parent receives a bounded envelope; the full subagent result is
-		// archived in the session's kline store and consolidated into the
-		// thematic memory via the validated applyExtraction path.
-		resultMaxTokens: config.compaction?.kline?.subagentResultMaxTokens,
+		// M3: no result budget — the parent receives the subagent's complete
+		// report; oversized single results are guarded by the tool's
+		// cache-oversized result policy and the regular kline compaction.
+		// With kline enabled the full result is additionally archived in the
+		// session's kline store and consolidated into the thematic memory via
+		// the validated applyExtraction path.
 		consolidatorFactory:
 			config.compaction?.enabled === true &&
 			config.compaction?.strategy === "kline"

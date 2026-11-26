@@ -14,13 +14,7 @@
  */
 
 import type { MessageWithMetadata } from "@cline/shared";
-import { CHARS_PER_TOKEN } from "../compaction-shared";
 import type { KlineContextStore } from "./types";
-
-/** Cap for one consolidated subagent entry's text. */
-const MAX_SUBAGENT_ENTRY_CHARS = 1_500;
-/** Cap for the topic overview derived from the task text. */
-const MAX_OVERVIEW_CHARS = 200;
 
 /** Serialize in-process consolidations (parallel spawn_agent calls). */
 let consolidationChain: Promise<unknown> = Promise.resolve();
@@ -50,7 +44,7 @@ export interface SubAgentConsolidationInput {
 	/** Subagent conversation id (provenance in the persisted record). */
 	conversationId?: string;
 	task: string;
-	/** FULL subagent result text (unclamped) — persisted verbatim. */
+	/** FULL subagent result text — persisted verbatim and consolidated uncut. */
 	resultText: string;
 	usage?: { inputTokens?: number; outputTokens?: number };
 	finishReason?: string;
@@ -70,8 +64,10 @@ export interface SubAgentConsolidationOutcome {
 }
 
 /**
- * Persist the subagent result as an original span and consolidate a
- * deterministic finding entry into the shared thematic memory. Never throws:
+ * Persist the subagent result as an original span and consolidate the
+ * subagent's complete self-authored summary into the shared thematic memory
+ * (no length cap beyond the store's non-silent boundary; the full text always
+ * stays recoverable through the entry's source reference). Never throws:
  * failures surface as `{ok: false, warning}`.
  */
 export async function consolidateSubAgentResult(
@@ -115,10 +111,9 @@ export async function consolidateSubAgentResult(
 			outcome.artifactPath = record.absolutePath;
 
 			// 2. Controlled consolidation through the standard validated path.
-			const summary = input.resultText
-				.replace(/\s+/g, " ")
-				.trim()
-				.slice(0, MAX_SUBAGENT_ENTRY_CHARS);
+			// The entry carries the subagent's complete summary plus an explicit
+			// pointer to the archived full result, so nothing is lost even if the
+			// store's non-silent text boundary ever applies.
 			const usageNote =
 				input.usage?.inputTokens !== undefined ||
 				input.usage?.outputTokens !== undefined
@@ -138,16 +133,13 @@ export async function consolidateSubAgentResult(
 						topicUpdates: [
 							{
 								topic,
-								overview: input.task
-									.replace(/\s+/g, " ")
-									.trim()
-									.slice(0, MAX_OVERVIEW_CHARS),
+								overview: input.task.trim(),
 								entries: [
 									{
 										id: "",
 										kind: "finding",
 										verified: true,
-										text: `${summary}${usageNote}`,
+										text: `${input.resultText.trim()}\n\n[Full archived result: ${record.ref}]${usageNote}`,
 										sources: [record.ref],
 										supersedes: [],
 									},
@@ -177,9 +169,4 @@ export async function consolidateSubAgentResult(
 					: "subagent consolidation failed",
 		};
 	}
-}
-
-/** Token budget → character budget for the parent-facing summary. */
-export function resultBudgetToChars(maxTokens: number): number {
-	return Math.max(CHARS_PER_TOKEN, Math.floor(maxTokens * CHARS_PER_TOKEN));
 }

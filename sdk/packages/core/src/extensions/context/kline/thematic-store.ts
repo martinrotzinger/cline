@@ -34,13 +34,21 @@ const INDEX_FILE = "index.md";
 const ACTIVE_CONTEXT_FILE = "active-context.md";
 const METRICS_FILE = "metrics.jsonl";
 
-/** Hard caps against prompt/store fragmentation. */
+/**
+ * Structural caps against prompt/store fragmentation. These are safety
+ * boundaries, not information limits: every capped text carries an explicit
+ * marker (never a silent cut), and the full information stays recoverable
+ * through the entry's source references and the archived original spans.
+ */
 export const KLINE_LIMITS = {
 	maxTopics: 64,
 	maxNewTopicsPerCompaction: 8,
 	maxEntriesPerTopicPerCompaction: 12,
 	maxActiveContextChars: 8_000,
-	maxEntryTextChars: 2_000,
+	// Persisted knowledge entries are not active context — they are only read
+	// on demand during retrieval — so this bound is generous and never a
+	// summary budget (subagent findings must survive consolidation uncut).
+	maxEntryTextChars: 16_000,
 	recentEntriesPerTopic: 3,
 } as const;
 
@@ -94,8 +102,14 @@ function slugify(raw: string): string {
 }
 
 function clampText(text: string, max: number): string {
-	const single = text.replace(/\s+/g, " ").trim();
-	return single.length <= max ? single : `${single.slice(0, max - 1)}…`;
+	const trimmed = text.trim();
+	if (trimmed.length <= max) {
+		return trimmed;
+	}
+	// Never cut silently: the marker tells the model (and humans) that content
+	// was condensed here and where the full text lives.
+	const marker = ` …[condensed at store limit; full text recoverable via this entry's source references and archived originals]`;
+	return `${trimmed.slice(0, Math.max(0, max - marker.length))}${marker}`;
 }
 
 export class KlineThematicStore {
