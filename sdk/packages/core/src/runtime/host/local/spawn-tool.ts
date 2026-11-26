@@ -10,6 +10,7 @@ import type {
 	SubAgentEndContext,
 	SubAgentStartContext,
 } from "../../../extensions/tools/team";
+import type { SubAgentControl } from "../../../extensions/tools/team/delegated-agent";
 import { createSpawnAgentTool } from "../../../extensions/tools/team";
 import {
 	buildApprovalConstraintsText,
@@ -43,12 +44,20 @@ export interface SpawnToolDeps {
 		event: AgentEvent,
 	): void;
 	invokeBackendOptional(method: string, ...args: unknown[]): Promise<void>;
+	/** Register a live subagent control for user routing (M3.2). */
+	registerSubAgentControl(control: SubAgentControl, sessionId: string): void;
+	/** Remove a subagent control after its run settled. */
+	unregisterSubAgentControl(subAgentId: string): void;
 }
 
 export interface SessionSubAgentLifecycleCallbacks {
 	onSubAgentEvent: (event: AgentEvent) => void;
 	onSubAgentStart: (context: SubAgentStartContext) => void;
 	onSubAgentEnd: (context: SubAgentEndContext) => void;
+	/** Register the live control of a starting subagent (M3.2). */
+	onSubAgentControl: (control: SubAgentControl) => void;
+	/** Called when a registered subagent control's run has settled. */
+	onSubAgentControlClosed: (subAgentId: string) => void;
 }
 
 export function createSessionSubAgentLifecycleCallbacks(
@@ -58,6 +67,10 @@ export function createSessionSubAgentLifecycleCallbacks(
 ): SessionSubAgentLifecycleCallbacks {
 	return {
 		onSubAgentEvent: (event) => deps.onAgentEvent(rootSessionId, config, event),
+		onSubAgentControl: (control) =>
+			deps.registerSubAgentControl(control, rootSessionId),
+		onSubAgentControlClosed: (subAgentId) =>
+			deps.unregisterSubAgentControl(subAgentId),
 		onSubAgentStart: (context) => {
 			const teamRuntime = deps.getSession(rootSessionId)?.runtime.teamRuntime;
 			deps.subAgentStarts.set(context.subAgentId, {
@@ -253,7 +266,10 @@ async function runSessionContextPreparation(input: {
 	onEvent: (event: AgentEvent) => void;
 	lifecycle: Pick<
 		SessionSubAgentLifecycleCallbacks,
-		"onSubAgentStart" | "onSubAgentEnd"
+		| "onSubAgentStart"
+		| "onSubAgentEnd"
+		| "onSubAgentControl"
+		| "onSubAgentControlClosed"
 	>;
 	mode: "package" | "self-retrieval";
 }): Promise<PreparedWorkerContext | undefined> {
@@ -307,6 +323,8 @@ async function runSessionContextPreparation(input: {
 		onEvent: input.onEvent,
 		approvalConstraints: buildApprovalConstraintsText(),
 		mode: input.mode,
+		onSubAgentControl: input.lifecycle.onSubAgentControl,
+		onSubAgentControlClosed: input.lifecycle.onSubAgentControlClosed,
 		onAgentStarted: (ids) => {
 			contextSubAgentId = ids.subAgentId;
 			contextConversationId = ids.conversationId;
@@ -364,6 +382,7 @@ async function runSessionContextPreparation(input: {
 			packageId: outcome.package.taskId,
 			mode: "package",
 			warnings: outcome.warnings,
+			...(contextSubAgentId ? { contextSubAgentId } : {}),
 		};
 	}
 	if (outcome.status === "failed") {
@@ -375,6 +394,7 @@ async function runSessionContextPreparation(input: {
 			}),
 			mode: "self-retrieval",
 			warnings: outcome.warnings,
+			...(contextSubAgentId ? { contextSubAgentId } : {}),
 		};
 	}
 	return undefined;

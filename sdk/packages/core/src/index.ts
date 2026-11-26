@@ -524,6 +524,14 @@ export type {
 	StartSessionConfig,
 	StartSessionInput,
 	StartSessionResult,
+	SubAgentInfo,
+	SubAgentsAbortInput,
+	SubAgentsAbortResult,
+	SubAgentsMemorySnapshot,
+	SubAgentsReadInput,
+	SubAgentsSendInput,
+	SubAgentsSendResult,
+	SubAgentsServiceApi,
 } from "./runtime/host/runtime-host";
 export {
 	isSessionNotFoundError,

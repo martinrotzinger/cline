@@ -22,7 +22,6 @@ import {
 	createTool,
 	zodToJsonSchema,
 	type AgentTool,
-	type AgentToolContext,
 } from "@cline/shared";
 import { z } from "zod";
 import type { MessageWithMetadata } from "@cline/shared";
@@ -36,8 +35,15 @@ import type {
 	KlineContextStore,
 	KlineOriginalRecord,
 } from "../../context/kline/types";
-import { createDelegatedAgent } from "./delegated-agent";
-import type { DelegatedAgentConfigProvider } from "./delegated-agent";
+import {
+	createDelegatedAgent,
+	createDelegatedAgentRunControl,
+	createSubAgentMessageQueue,
+} from "./delegated-agent";
+import type {
+	DelegatedAgentConfigProvider,
+	SubAgentControl,
+} from "./delegated-agent";
 
 const TOOL_RESULT_CHAR_MARKER =
 	" …[excerpt truncated; retrieve the full record via the listed reference]";
@@ -365,6 +371,8 @@ export interface SaveContextPackageToolOptions {
 	parentTaskId: string;
 	objective: string;
 	mandatory: ContextPackage["mandatory"];
+	/** Subagent id of the producing context agent (provenance, optional). */
+	preparedByAgentId?: string;
 	/** Called when a package is successfully persisted. */
 	onPackage: (pkg: ContextPackage) => void;
 }
@@ -429,6 +437,7 @@ export function createSaveContextPackageTool(
 					].flatMap((section) => section.references))],
 					unresolvedQuestions: input.unresolved_questions,
 					preparedBy: "context-agent",
+					preparedByAgentId: options.preparedByAgentId,
 					preparedAt: new Date().toISOString(),
 					delivery: "package",
 					warnings: [],
@@ -531,6 +540,13 @@ export interface RunContextPreparationOptions {
 		subAgentId: string;
 		conversationId: string;
 	}) => void;
+	/**
+	 * M3.2 observability: register the context agent's live control handle
+	 * (message routing + cancellation). Best-effort; never affects the run.
+	 */
+	onSubAgentControl?: (control: SubAgentControl) => void;
+	/** Called when the context agent run has settled. */
+	onSubAgentControlClosed?: (subAgentId: string) => void;
 }
 
 /**
@@ -562,11 +578,17 @@ export async function runContextPreparation(
 		activeContext: await options.store.thematic.readActiveContext(),
 		approvalConstraints: options.approvalConstraints,
 	};
+	let contextSubAgentId: string | undefined;
 	const saveTool = createSaveContextPackageTool({
 		store: options.store,
 		parentTaskId: options.parentTaskId,
 		objective: options.task,
 		mandatory,
+		// Resolved lazily: the agent (and its id) is created below, but the tool
+		// only runs during the agent's turn — after the id is assigned.
+		get preparedByAgentId() {
+			return contextSubAgentId;
+		},
 		onPackage: (pkg) => {
 			savedPackage = pkg;
 		},
@@ -581,6 +603,25 @@ export async function runContextPreparation(
 		}),
 		saveTool,
 	];
+	// The context agent gets its own abort controller so a user-initiated
+	// cancel (via SubAgentControl) does not touch the parent run; the parent's
+	// signal is linked in so a parent abort still cancels the child.
+	const agentAbortController = new AbortController();
+	const onParentAbort = () =>
+		agentAbortController.abort(options.abortSignal?.reason);
+	if (options.abortSignal) {
+		if (options.abortSignal.aborted) {
+			onParentAbort();
+		} else {
+			options.abortSignal.addEventListener("abort", onParentAbort, {
+				once: true,
+			});
+		}
+	}
+	// The message queue must exist before the agent: its `drain` becomes the
+	// agent's `consumePendingUserMessage` (model-request boundary injection),
+	// while the control writes into it.
+	const messageQueue = createSubAgentMessageQueue();
 	const agent = createDelegatedAgent({
 		kind: "subagent",
 		prompt: CONTEXT_AGENT_ROLE_PROMPT,
@@ -588,11 +629,31 @@ export async function runContextPreparation(
 		tools: tools as unknown as AgentTool[],
 		maxIterations: options.maxIterations,
 		parentAgentId: options.parentAgentId,
-		abortSignal: options.abortSignal,
+		abortSignal: agentAbortController.signal,
 		onEvent: options.onEvent,
 		role: "context",
+		consumePendingUserMessage: messageQueue.drain,
 	});
 	const conversationId = agent.getConversationId();
+	const subAgentId = agent.getAgentId();
+	contextSubAgentId = subAgentId;
+	const runControl = createDelegatedAgentRunControl({
+		agent,
+		messageQueue,
+		subAgentId,
+		conversationId,
+		parentAgentId: options.parentAgentId,
+		role: "context",
+		task: options.task,
+		abortController: agentAbortController,
+	});
+	if (options.onSubAgentControl) {
+		try {
+			options.onSubAgentControl(runControl.control);
+		} catch {
+			// Best-effort observer callback.
+		}
+	}
 	if (options.onAgentStarted) {
 		try {
 			options.onAgentStarted({
@@ -616,6 +677,14 @@ export async function runContextPreparation(
 				],
 			}),
 		);
+		runControl.markSettled();
+		if (options.onSubAgentControlClosed) {
+			try {
+				options.onSubAgentControlClosed(subAgentId);
+			} catch {
+				// Best-effort observer callback.
+			}
+		}
 		const pkg = savedPackage as ContextPackage | undefined;
 		if (!pkg) {
 			// No persisted package: never fake success. Persist the failure and
@@ -633,6 +702,14 @@ export async function runContextPreparation(
 			usage: result.usage,
 		};
 	} catch (error) {
+		runControl.markSettled();
+		if (options.onSubAgentControlClosed) {
+			try {
+				options.onSubAgentControlClosed(subAgentId);
+			} catch {
+				// Best-effort observer callback.
+			}
+		}
 		const message = error instanceof Error ? error.message : String(error);
 		await persistFailure(options, message, conversationId, warnings);
 		return {

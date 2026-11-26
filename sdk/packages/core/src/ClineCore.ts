@@ -10,6 +10,7 @@ import {
 	createClineCorePendingPromptsApi,
 	createClineCorePluginCommandsApi,
 	createClineCoreSettingsApi,
+	createClineCoreSubAgentsApi,
 	type RuntimeHostServiceExtensions,
 } from "./cline-core/runtime-services";
 import {
@@ -42,6 +43,7 @@ import type {
 	RuntimeHostSubscribeOptions,
 	SessionConnectionRuntimeService,
 	SessionModelRuntimeService,
+	SubAgentsServiceApi,
 	SessionUsageRuntimeService,
 	StartSessionInput,
 	StartSessionResult,
@@ -106,6 +108,8 @@ export class ClineCore {
 	readonly pluginCommands: PluginCommandsApi;
 	readonly featureFlags: FeatureFlagsService;
 	readonly pendingPrompts: PendingPromptsServiceApi;
+	/** M3.2: route user messages/cancellation to individual subagents. */
+	readonly subAgents: SubAgentsServiceApi;
 	private readonly host: RuntimeHost;
 	private readonly prepare: ClineCoreOptions["prepare"] | undefined;
 	private readonly capabilities: RuntimeCapabilities | undefined;
@@ -145,6 +149,7 @@ export class ClineCore {
 		this.settings = createClineCoreSettingsApi(host);
 		this.pluginCommands = createClineCorePluginCommandsApi(host);
 		this.pendingPrompts = createClineCorePendingPromptsApi(host);
+		this.subAgents = createClineCoreSubAgentsApi(host);
 		this.automation = new ClineCoreAutomationController(() => {
 			if (!this.automationService) {
 				throw new Error(

@@ -84,6 +84,13 @@ export interface BuildDelegatedAgentConfigOptions {
 	) => Promise<ToolApprovalResult> | ToolApprovalResult;
 	role?: string;
 	cwd?: string;
+	/**
+	 * Read at every model-request boundary of the delegated run (never during
+	 * a running tool call): returning a string injects it as a user message
+	 * into the delegated agent's own context. Used for user→subagent
+	 * messaging (M3.2); the queue lives with the spawn control, not here.
+	 */
+	consumePendingUserMessage?: () => string | undefined;
 }
 
 export function createDelegatedAgentConfigProvider(
@@ -143,6 +150,7 @@ export function buildDelegatedAgentConfig(
 		requestToolApproval: options.requestToolApproval,
 		logger: runtimeConfig.logger,
 		role: options.role,
+		consumePendingUserMessage: options.consumePendingUserMessage,
 	};
 }
 
@@ -155,4 +163,111 @@ export function createDelegatedAgent(
 		session.subscribeEvents(config.onEvent);
 	}
 	return session;
+}
+
+/**
+ * Live handle for one running subagent (M3.2). Registered by the spawn tool
+ * with the host so user messages and cancellation can be routed to the exact
+ * agent — never to the parent. All methods are safe to call at any time:
+ * message delivery waits for the agent's next model-request boundary (a
+ * running tool call is never interrupted), and `abort` only cancels this
+ * agent's run. Persisted artifacts survive an abort.
+ */
+export interface SubAgentControl {
+	subAgentId: string;
+	conversationId: string;
+	parentAgentId: string;
+	role: "context" | "worker";
+	/** Task the agent was delegated (its initial prompt). */
+	task: string;
+	/** True while the delegated run has not finished. */
+	isRunning(): boolean;
+	/**
+	 * Queue a user message for this agent's own context. Returns false when
+	 * the agent already finished (the message is then dropped, not rerouted).
+	 */
+	sendMessage(text: string): boolean;
+	/** Abort this agent's run only; persisted artifacts are preserved. */
+	abort(reason?: unknown): void;
+	/** Snapshot of the agent's current conversation (its own context). */
+	getMessages(): import("@cline/shared").AgentResult["messages"];
+}
+
+export interface DelegatedAgentRunControl {
+	control: SubAgentControl;
+	/** Mark the delegated run as finished (control stops accepting input). */
+	markSettled(): void;
+}
+
+/**
+ * Shared user-message queue for one delegated agent (M3.2). The queue is
+ * created BEFORE the agent so its `drain` can be wired into the agent config
+ * (`consumePendingUserMessage`, consumed at every model-request boundary),
+ * while the SubAgentControl writes into the same queue via `push`.
+ */
+export interface SubAgentMessageQueue {
+	/** Drain the next queued user message, oldest first. */
+	drain: () => string | undefined;
+	/** Enqueue a user message for the agent's own context. */
+	push: (text: string) => void;
+	/** Queued (not yet drained) message count. */
+	size: () => number;
+}
+
+export function createSubAgentMessageQueue(): SubAgentMessageQueue {
+	const queue: string[] = [];
+	return {
+		drain: () => queue.shift(),
+		push: (text: string) => {
+			queue.push(text);
+		},
+		size: () => queue.length,
+	};
+}
+
+/**
+ * Build the shared SubAgentControl for a delegated agent run: a message
+ * queue consumed by the agent's `consumePendingUserMessage` config and an
+ * isolated abort controller linked to (but not shared with) the parent
+ * signal. Used by the spawn tool for workers and by the context-preparation
+ * step for the context agent.
+ */
+export function createDelegatedAgentRunControl(options: {
+	agent: Pick<SessionRuntime, "notifyPendingUserMessage" | "getMessages">;
+	/** Queue shared with the agent config's `consumePendingUserMessage`. */
+	messageQueue: SubAgentMessageQueue;
+	subAgentId: string;
+	conversationId: string;
+	parentAgentId: string;
+	role: "context" | "worker";
+	task: string;
+	abortController: AbortController;
+}): DelegatedAgentRunControl {
+	let settled = false;
+	return {
+		markSettled: () => {
+			settled = true;
+		},
+		control: {
+			subAgentId: options.subAgentId,
+			conversationId: options.conversationId,
+			parentAgentId: options.parentAgentId,
+			role: options.role,
+			task: options.task,
+			isRunning: () => !settled,
+			sendMessage: (text: string) => {
+				const trimmed = text.trim();
+				if (!trimmed || settled) return false;
+				options.messageQueue.push(trimmed);
+				options.agent.notifyPendingUserMessage();
+				return true;
+			},
+			abort: (reason?: unknown) => {
+				if (!settled) {
+					options.abortController.abort(reason ?? "subagent cancelled by user");
+				}
+			},
+			getMessages: () => options.agent.getMessages(),
+		},
+	};
 }

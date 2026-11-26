@@ -370,6 +370,88 @@ export interface CommandExecutionRuntimeService {
 	proceedWhileRunning(sessionId: string, toolCallId?: string): Promise<number>;
 }
 
+// ---------------------------------------------------------------------------
+// Sub-agent control (M3.2): route user messages / cancellation / context
+// inspection to exactly one delegated subagent of a session.
+// ---------------------------------------------------------------------------
+
+export interface SubAgentsSendInput {
+	sessionId: string;
+	subAgentId: string;
+	text: string;
+}
+
+export interface SubAgentsAbortInput {
+	sessionId: string;
+	subAgentId: string;
+	reason?: string;
+}
+
+export interface SubAgentsReadInput {
+	sessionId: string;
+	subAgentId: string;
+}
+
+export interface SubAgentInfo {
+	subAgentId: string;
+	conversationId: string;
+	parentAgentId: string;
+	role: "context" | "worker";
+	task: string;
+	running: boolean;
+}
+
+export interface SubAgentsSendResult {
+	/** False when the subagent already finished (message dropped, not rerouted). */
+	delivered: boolean;
+}
+
+export interface SubAgentsAbortResult {
+	/** False when the subagent was not running anymore. */
+	aborted: boolean;
+}
+
+export interface SubAgentsServiceApi {
+	/** All subagents of the session that still have a live control handle. */
+	list(input: { sessionId: string }): Promise<SubAgentInfo[]>;
+	/**
+	 * Queue a user message into the subagent's own context. Delivery waits
+	 * for the agent's next model-request boundary — a running tool call is
+	 * never interrupted and the parent agent is never involved.
+	 */
+	send(input: SubAgentsSendInput): Promise<SubAgentsSendResult>;
+	/** Cancel only this subagent's run; persisted artifacts are preserved. */
+	abort(input: SubAgentsAbortInput): Promise<SubAgentsAbortResult>;
+	/**
+	 * The subagent's own conversation (its isolated LLM context), live while
+	 * running and from persistence after completion.
+	 */
+	readConversation(
+		input: SubAgentsReadInput,
+	): Promise<LlmsProviders.MessageWithMetadata[]>;
+	/**
+	 * Persistent memory attached to the subagent: the session's kline topic
+	 * index and active context, plus the context package it produced (when
+	 * resolvable). Read-only; never mutates the store.
+	 */
+	readMemory(input: SubAgentsReadInput): Promise<SubAgentsMemorySnapshot>;
+}
+
+export interface SubAgentsMemorySnapshot {
+	/** kline topic index markdown. */
+	topicIndex: string;
+	/** kline active context markdown (incl. binding decisions). */
+	activeContext: string;
+	/** kline:// references linked to the subagent's context package. */
+	packageRefs: string[];
+	/** The context package produced by this subagent, when resolvable. */
+	packageJson?: string;
+}
+
+export interface SubAgentsRuntimeService {
+	readonly subAgents: SubAgentsServiceApi;
+}
+
 export interface RuntimeHostSubscribeOptions {
 	sessionId?: string;
 }

@@ -21,7 +21,10 @@ import {
 import { z } from "zod";
 import {
 	createDelegatedAgent,
+	createDelegatedAgentRunControl,
+	createSubAgentMessageQueue,
 	type DelegatedAgentConfigProvider,
+	type SubAgentControl,
 } from "./delegated-agent";
 import type { ContextPreparationMode } from "./context-preparation";
 import {
@@ -29,6 +32,9 @@ import {
 	type BuildSubAgentResultEnvelopeInput,
 	type SubAgentResultEnvelope,
 } from "./subagent-result";
+
+// Re-exported for host/registry convenience (M3.2 subagent observability).
+export type { SubAgentControl } from "./delegated-agent";
 
 type AgentExtension = NonNullable<AgentConfig["extensions"]>[number];
 type AgentFinishReason = AgentResult["finishReason"];
@@ -53,6 +59,11 @@ export interface PreparedWorkerContext {
 	packageId?: string;
 	mode: ContextPreparationMode;
 	warnings: string[];
+	/**
+	 * Id of the context agent that prepared the package (M3.2). Lets the UI
+	 * bind a second inspector to the preparation agent's own transcript.
+	 */
+	contextSubAgentId?: string;
 }
 
 export interface SpawnAgentOutput {
@@ -105,6 +116,9 @@ export interface SubAgentEndContext {
 	role?: "context" | "worker";
 	contextPackageId?: string;
 }
+
+// SubAgentControl is defined in `delegated-agent.ts` (canonical home, shared
+// with the context-preparation step) and imported/re-exported above.
 
 export interface SpawnAgentToolConfig {
 	configProvider: DelegatedAgentConfigProvider;
@@ -176,6 +190,16 @@ export interface SpawnAgentToolConfig {
 		input: SpawnAgentInput;
 		context: AgentToolContext;
 	}) => Promise<PreparedWorkerContext | undefined> | PreparedWorkerContext | undefined;
+	/**
+	 * Called once per spawned subagent (workers and, via the preparation
+	 * step, context agents) with its live control handle (M3.2). The host
+	 * keeps it in a registry so user messages and cancellation can be
+	 * routed to the exact agent. Callbacks are best-effort: errors are
+	 * swallowed and never affect the delegated run.
+	 */
+	onSubAgentControl?: (control: SubAgentControl) => void;
+	/** Called when a previously registered subagent control has finished. */
+	onSubAgentControlClosed?: (subAgentId: string) => void;
 }
 
 /**
@@ -231,6 +255,25 @@ export function createSpawnAgentTool(
 				? await config.createSubAgentTools(input, context)
 				: (config.subAgentTools ?? []);
 
+			// Per-agent cancellation + user-message injection (M3.2): each
+			// subagent gets its own AbortController linked to the parent
+			// signal (parent abort still cancels the child), plus a queue
+			// consumed at the agent's model-request boundaries — a message
+			// never reaches the parent and never interrupts a running tool.
+			const agentAbortController = new AbortController();
+			const onParentAbort = () => agentAbortController.abort(context.signal?.reason);
+			if (context.signal) {
+				if (context.signal.aborted) {
+					onParentAbort();
+				} else {
+					context.signal.addEventListener("abort", onParentAbort, { once: true });
+				}
+			}
+
+			// The message queue must exist before the agent: its `drain`
+			// becomes the agent's `consumePendingUserMessage` (model-request
+			// boundary injection), while the control writes into it.
+			const messageQueue = createSubAgentMessageQueue();
 			const subAgent = createDelegatedAgent({
 				kind: "subagent",
 				prompt: input.systemPrompt,
@@ -238,15 +281,51 @@ export function createSpawnAgentTool(
 				tools,
 				maxIterations: config.defaultMaxIterations,
 				parentAgentId: context.agentId,
-				abortSignal: context.signal,
+				abortSignal: agentAbortController.signal,
 				onEvent: config.onSubAgentEvent,
 				hookErrorMode: config.hookErrorMode,
 				toolPolicies: config.toolPolicies,
 				requestToolApproval: config.requestToolApproval,
+				consumePendingUserMessage: messageQueue.drain,
 			});
 			const subAgentId = subAgent.getAgentId();
 			const conversationId = subAgent.getConversationId();
 			const parentAgentId = context.agentId;
+			const runControl = createDelegatedAgentRunControl({
+				agent: subAgent,
+				messageQueue,
+				subAgentId,
+				conversationId,
+				parentAgentId,
+				role: "worker",
+				task: prepared?.workerTask ?? input.task,
+				abortController: agentAbortController,
+			});
+			const { control } = runControl;
+			if (config.onSubAgentControl) {
+				try {
+					config.onSubAgentControl(control);
+				} catch {
+					// Best-effort observer callback.
+				}
+			}
+			// Bind the UI's spawn_agent tool-call entry to this subagent's
+			// identity (role, context package) via a tool progress update.
+			try {
+				context.emitUpdate?.({
+					kind: "identity",
+					subAgentId,
+					conversationId,
+					role: "worker",
+					contextPackageId: prepared?.packageId,
+					...(prepared?.contextSubAgentId
+						? { contextSubAgentId: prepared.contextSubAgentId }
+						: {}),
+					workerTask: prepared?.workerTask ?? input.task,
+				});
+			} catch {
+				// Observability must never break the delegation.
+			}
 			if (config.onSubAgentStart) {
 				try {
 					await config.onSubAgentStart({
@@ -263,6 +342,14 @@ export function createSpawnAgentTool(
 			}
 			try {
 				const result = await subAgent.run(prepared?.workerTask ?? input.task);
+				runControl.markSettled();
+				if (config.onSubAgentControlClosed) {
+					try {
+						config.onSubAgentControlClosed(subAgentId);
+					} catch {
+						// Best-effort observer callback.
+					}
+				}
 				// The parent receives the result envelope: the subagent's
 				// complete self-authored report plus resolvable references.
 				// Nothing is clamped here; oversized single results are handled
@@ -309,13 +396,47 @@ export function createSpawnAgentTool(
 				}
 				return output;
 			} catch (error) {
+				runControl.markSettled();
+				if (config.onSubAgentControlClosed) {
+					try {
+						config.onSubAgentControlClosed(subAgentId);
+					} catch {
+						// Best-effort observer callback.
+					}
+				}
 				if (config.onSubAgentEnd) {
+					// Snapshot prior messages defensively: a failed snapshot
+					// must not swallow the end callback itself (M3.2 §4 —
+					// preserve everything the agent produced before the
+					// failure/abort; the child transcript is persisted from
+					// agentResult.messages).
+					let priorMessages: ReturnType<typeof subAgent.getMessages> = [];
+					try {
+						priorMessages = subAgent.getMessages();
+					} catch {
+						priorMessages = [];
+					}
 					try {
 						await config.onSubAgentEnd({
 							subAgentId,
 							conversationId,
 							parentAgentId,
 							input,
+							agentResult: {
+								text: "",
+								usage: { inputTokens: 0, outputTokens: 0 },
+								messages: priorMessages,
+								toolCalls: [],
+								iterations: 0,
+								finishReason: "aborted",
+								model: {
+									id: config.configProvider.getConnectionConfig().modelId,
+									provider: config.configProvider.getConnectionConfig().providerId,
+								},
+								startedAt: new Date(),
+								endedAt: new Date(),
+								durationMs: 0,
+							},
 							error: error instanceof Error ? error : new Error(String(error)),
 						});
 					} catch {

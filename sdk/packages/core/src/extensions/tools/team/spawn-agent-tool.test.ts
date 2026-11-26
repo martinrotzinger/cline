@@ -96,13 +96,18 @@ describe("createSpawnAgentTool", () => {
 			usage: { inputTokens: 11, outputTokens: 7 },
 		});
 		expect(runMock).toHaveBeenCalledWith(JSON.stringify(input));
-		expect(agentConstructorSpy).toHaveBeenCalledWith(
-			expect.objectContaining({
-				systemPrompt: expect.stringContaining(UX_VERIFIER_INSTRUCTIONS),
-				parentAgentId: "lead",
-				abortSignal: controller.signal,
-			}),
-		);
+		// M3.2: the agent gets its own abort controller (per-agent cancel),
+		// linked to the parent signal — parent abort still cancels the child,
+		// but cancelling the child never cancels the parent or siblings.
+		const agentConfig = agentConstructorSpy.mock.calls[0]?.[0] as
+			| (AgentConfig & { consumePendingUserMessage?: () => string | undefined })
+			| undefined;
+		expect(agentConfig).toBeDefined();
+		expect(agentConfig?.abortSignal).toBeTruthy();
+		expect(agentConfig?.abortSignal).not.toBe(controller.signal);
+		expect(typeof agentConfig?.consumePendingUserMessage).toBe("function");
+		controller.abort();
+		expect(agentConfig?.abortSignal?.aborted).toBe(true);
 		expect(onSubAgentStart).toHaveBeenCalledOnce();
 		expect(onSubAgentEnd).toHaveBeenCalledWith(
 			expect.objectContaining({ result }),

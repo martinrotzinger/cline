@@ -6,6 +6,8 @@ import type {
 	SessionConnectionRuntimeService,
 	SessionModelRuntimeService,
 	SessionUsageRuntimeService,
+	SubAgentsRuntimeService,
+	SubAgentsServiceApi,
 } from "../runtime/host/runtime-host";
 import type {
 	PluginCommandsApi,
@@ -35,7 +37,8 @@ export type RuntimeHostServiceExtensions = RuntimeHost &
 			SessionUsageRuntimeService &
 			SessionConnectionRuntimeService &
 			SessionModelRuntimeService &
-			McpAppsRuntimeService
+			McpAppsRuntimeService &
+			SubAgentsRuntimeService
 	>;
 
 export function createClineCoreSettingsApi(
@@ -81,6 +84,35 @@ export function createClineCorePendingPromptsApi(
 		},
 		delete(input) {
 			return getService().delete(input);
+		},
+	};
+}
+
+export function createClineCoreSubAgentsApi(
+	host: RuntimeHost,
+): SubAgentsServiceApi {
+	function getService(): SubAgentsServiceApi {
+		const service = (host as RuntimeHostServiceExtensions).subAgents;
+		if (!service) {
+			throw new Error("Sub-agent control service is not available.");
+		}
+		return service;
+	}
+	return {
+		list(input) {
+			return getService().list(input);
+		},
+		send(input) {
+			return getService().send(input);
+		},
+		abort(input) {
+			return getService().abort(input);
+		},
+		readConversation(input) {
+			return getService().readConversation(input);
+		},
+		readMemory(input) {
+			return getService().readMemory(input);
 		},
 	};
 }

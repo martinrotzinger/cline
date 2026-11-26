@@ -61,6 +61,8 @@ export interface ContextPackage {
 	unresolvedQuestions: string[];
 	/** Provenance. */
 	preparedBy: "context-agent";
+	/** Subagent id of the context agent that produced this package (M3.2 observability). */
+	preparedByAgentId?: string;
 	preparedAt: string;
 	/** Context agent conversation id (observability: its own tab/trace). */
 	conversationId?: string;
@@ -144,6 +146,13 @@ export class ContextPackageStore {
 			.filter((name) => name.endsWith(".json") && !name.endsWith(".failed.json"))
 			.map((name) => name.slice(0, -".json".length))
 			.sort();
+	}
+
+	/** All stored packages, oldest first. Read failures are skipped. */
+	listAll(): ContextPackage[] {
+		return this.list()
+			.map((taskId) => this.load(taskId))
+			.filter((pkg): pkg is ContextPackage => pkg !== undefined);
 	}
 }
 

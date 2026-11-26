@@ -21,6 +21,11 @@ import {
 	createContextCompactionPrepareTurn,
 	createImportedHistoryCompactionPrepareTurn,
 } from "../../extensions/context/compaction";
+import { ContextPackageStore } from "../../extensions/context/kline/context-package";
+import {
+	createKlineContextStore,
+	resolveKlineRootDir,
+} from "../../extensions/context/kline/kline-store";
 import type {
 	McpAppResourceReadRequest,
 	McpAppsRuntime,
@@ -90,6 +95,7 @@ import {
 	readSessionHistoryOriginMetadata,
 	withSessionHistoryOriginMetadata,
 } from "../../session/history-origin";
+import { makeSubSessionId } from "../../session/models/session-graph";
 import {
 	projectSessionCompactionState,
 	type SessionCompactionState,
@@ -147,6 +153,7 @@ import {
 	createSessionSubAgentLifecycleCallbacks,
 	type SubAgentStartTracker,
 } from "./local/spawn-tool";
+import type { SubAgentControl } from "../../extensions/tools/team/delegated-agent";
 import { loadUserFileContent } from "./local/user-files";
 import type {
 	ListSessionsOptions,
@@ -158,6 +165,11 @@ import type {
 	RuntimeHostSubscribeOptions,
 	SendSessionInput,
 	SessionAccumulatedUsage,
+	SubAgentInfo,
+	SubAgentsAbortInput,
+	SubAgentsSendInput,
+	SubAgentsServiceApi,
+	SubAgentsReadInput,
 	SessionConnectionUpdate,
 	SessionUsageSummary,
 	StartSessionInput,
@@ -293,6 +305,8 @@ function isSessionDirectedPluginEvent(name: string): boolean {
 export class LocalRuntimeHost implements RuntimeHost {
 	public readonly runtimeAddress = undefined;
 	public readonly pendingPrompts: PendingPromptsServiceApi;
+	/** M3.2: route user messages/cancellation to individual subagents. */
+	public readonly subAgents: SubAgentsServiceApi;
 	public readonly pluginCommands: PluginCommandsApi;
 	private readonly pluginCommandManager: PluginCommandManager;
 	private readonly sessionService: SessionBackend;
@@ -318,6 +332,11 @@ export class LocalRuntimeHost implements RuntimeHost {
 		SessionAccumulatedUsage
 	>();
 	private readonly subAgentStarts: SubAgentStartTracker = new Map();
+	/** Live subagent controls by subAgentId (M3.2 observability/routing). */
+	private readonly subAgentControls = new Map<
+		string,
+		{ control: SubAgentControl; sessionId: string }
+	>();
 	private readonly pendingPromptsController: PendingPromptsController;
 	private readonly eventBridge: AgentEventBridge;
 	private readonly sessionVersioning = new SessionVersioningService();
@@ -429,6 +448,97 @@ export class LocalRuntimeHost implements RuntimeHost {
 				this.pendingPromptsController.list(input.sessionId),
 			update: async (input) => this.pendingPromptsController.update(input),
 			delete: async (input) => this.pendingPromptsController.delete(input),
+		};
+		this.subAgents = {
+			list: async ({ sessionId }) => {
+				const infos: SubAgentInfo[] = [];
+				for (const [subAgentId, entry] of this.subAgentControls) {
+					if (entry.sessionId !== sessionId) continue;
+					infos.push({
+						subAgentId,
+						conversationId: entry.control.conversationId,
+						parentAgentId: entry.control.parentAgentId,
+						role: entry.control.role,
+						task: entry.control.task,
+						running: entry.control.isRunning(),
+					});
+				}
+				return infos;
+			},
+			send: async ({ sessionId, subAgentId, text }: SubAgentsSendInput) => {
+				const entry = this.subAgentControls.get(subAgentId);
+				if (!entry || entry.sessionId !== sessionId) {
+					return { delivered: false };
+				}
+				return { delivered: entry.control.sendMessage(text) };
+			},
+			abort: async ({ sessionId, subAgentId, reason }: SubAgentsAbortInput) => {
+				const entry = this.subAgentControls.get(subAgentId);
+				if (!entry || entry.sessionId !== sessionId) {
+					return { aborted: false };
+				}
+				if (!entry.control.isRunning()) {
+					return { aborted: false };
+				}
+				entry.control.abort(reason ?? "subagent cancelled by user");
+				return { aborted: true };
+			},
+			readConversation: async ({
+				sessionId,
+				subAgentId,
+			}: SubAgentsReadInput) => {
+				const entry = this.subAgentControls.get(subAgentId);
+				if (entry && entry.sessionId === sessionId) {
+					return entry.control.getMessages();
+				}
+				// Completed subagent: its control handle is gone, so read the
+				// persisted child-session transcript instead.
+				const persisted = await this.readSessionMessages(
+					makeSubSessionId(sessionId, subAgentId),
+				);
+				return persisted ?? [];
+			},
+			readMemory: async ({
+				sessionId,
+				subAgentId,
+			}: SubAgentsReadInput) => {
+				// Read-only snapshot of the session's persistent memory. Never
+				// mutates the store; secrets storage is not reachable from here.
+				const session = this.sessions.get(sessionId);
+				const rootDir = resolveKlineRootDir({
+					sessionId,
+					rootDir: session?.config.compaction?.kline?.rootDir,
+				});
+				let topicIndex = "";
+				let activeContext = "";
+				try {
+					const store = createKlineContextStore({ sessionId, rootDir });
+					topicIndex = await store.thematic.readTopicIndex();
+					activeContext = (await store.thematic.readActiveContext()) ?? "";
+				} catch {
+					// No kline store for this session — empty memory view.
+				}
+				let packageRefs: string[] = [];
+				let packageJson: string | undefined;
+				try {
+					const packages = new ContextPackageStore(rootDir).listAll();
+					const owned = packages.filter(
+						(pkg) => pkg.preparedByAgentId === subAgentId,
+					);
+					// Fall back to the latest package of this session when the
+					// provenance stamp is missing (pre-M3.2 packages).
+					const pkg =
+						owned.at(-1) ??
+						packages.filter((p) => p.parentTaskId === sessionId).at(-1);
+					if (pkg) {
+						packageRefs = pkg.references;
+						packageJson = JSON.stringify(pkg, null, 2);
+					}
+				} catch {
+					// Package inspection is best-effort.
+				}
+				return { topicIndex, activeContext, packageRefs, packageJson };
+			},
 		};
 		this.eventBridge = new AgentEventBridge({
 			getSession: (sid) => this.sessions.get(sid),
@@ -686,6 +796,15 @@ export class LocalRuntimeHost implements RuntimeHost {
 		const subAgentDeps = {
 			getSession: (sid: string) => this.sessions.get(sid),
 			subAgentStarts: this.subAgentStarts,
+			registerSubAgentControl: (control: SubAgentControl, sid: string) => {
+				this.subAgentControls.set(control.subAgentId, {
+					control,
+					sessionId: sid,
+				});
+			},
+			unregisterSubAgentControl: (subAgentId: string) => {
+				this.subAgentControls.delete(subAgentId);
+			},
 			onAgentEvent: (
 				rootSessionId: string,
 				config: CoreSessionConfig,
