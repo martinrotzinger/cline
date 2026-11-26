@@ -19,10 +19,13 @@ import {
 	readSessionCheckpointHistory,
 	resolveDefaultMcpSettingsPath,
 	type SessionHistoryRecord,
+	type SubAgentInfo,
+	type SubAgentsMemorySnapshot,
 	setTelemetryOptOutGlobally,
 	type UserInstructionConfigService,
 } from "@cline/core"
 import { loadCloudModels } from "@cline/core/cloud"
+import type * as LlmsProviders from "@cline/llms"
 import { formatDisplayUserInput, type RemoteConfig, type RemoteConfigBundle } from "@cline/shared"
 import type { ApiConfiguration } from "@shared/api"
 import type { ChatContent } from "@shared/ChatContent"
@@ -1641,6 +1644,106 @@ export class Controller {
 			Logger.warn(`[SdkController] cancelQueuedPrompt: Prompt not found: ${trimmedPromptId}`)
 		}
 		await this.postStateToWebview()
+	}
+
+	// -----------------------------------------------------------------
+	// M3.2 subagent observability & interaction
+	// -----------------------------------------------------------------
+
+	/**
+	 * Subagents of the active session (live controls; recently settled ones
+	 * while their handle is still registered). Empty when the host has no
+	 * subagent support (e.g. cloud sessions).
+	 */
+	async listSubAgents(): Promise<SubAgentInfo[]> {
+		const activeSession = this.sessions.getActiveSession()
+		if (!activeSession?.sdkHost.listSubAgents) {
+			return []
+		}
+		try {
+			return await activeSession.sdkHost.listSubAgents(activeSession.sessionId)
+		} catch (error) {
+			Logger.warn(`[SdkController] listSubAgents failed: ${String(error)}`)
+			return []
+		}
+	}
+
+	/**
+	 * Queue a user message into one running subagent's own context. Delivered
+	 * at the subagent's next model-request boundary; never rerouted to the
+	 * parent and never interrupting a running tool call.
+	 *
+	 * @returns false when the subagent already settled or is unknown.
+	 */
+	async sendSubAgentMessage(subAgentId: string, text: string): Promise<boolean> {
+		const activeSession = this.sessions.getActiveSession()
+		if (!activeSession?.sdkHost.sendSubAgentMessage || !text.trim()) {
+			return false
+		}
+		try {
+			const result = await activeSession.sdkHost.sendSubAgentMessage(activeSession.sessionId, subAgentId, text)
+			return result.delivered
+		} catch (error) {
+			Logger.warn(`[SdkController] sendSubAgentMessage failed: ${String(error)}`)
+			return false
+		}
+	}
+
+	/**
+	 * Cancel one running subagent without touching the parent task.
+	 *
+	 * @returns false when the subagent was not running anymore.
+	 */
+	async cancelSubAgent(subAgentId: string): Promise<boolean> {
+		const activeSession = this.sessions.getActiveSession()
+		if (!activeSession?.sdkHost.abortSubAgent) {
+			return false
+		}
+		try {
+			const result = await activeSession.sdkHost.abortSubAgent(
+				activeSession.sessionId,
+				subAgentId,
+				"subagent cancelled by user",
+			)
+			return result.aborted
+		} catch (error) {
+			Logger.warn(`[SdkController] cancelSubAgent failed: ${String(error)}`)
+			return false
+		}
+	}
+
+	/**
+	 * The subagent's own conversation (isolated LLM context). Live while the
+	 * control handle exists, persisted transcript after completion.
+	 */
+	async readSubAgentConversation(subAgentId: string): Promise<LlmsProviders.MessageWithMetadata[]> {
+		const activeSession = this.sessions.getActiveSession()
+		if (!activeSession?.sdkHost.readSubAgentConversation) {
+			return []
+		}
+		try {
+			return await activeSession.sdkHost.readSubAgentConversation(activeSession.sessionId, subAgentId)
+		} catch (error) {
+			Logger.warn(`[SdkController] readSubAgentConversation failed: ${String(error)}`)
+			return []
+		}
+	}
+
+	/**
+	 * Persistent memory attached to one subagent (kline topics + its context
+	 * package). Read-only snapshot.
+	 */
+	async readSubAgentMemory(subAgentId: string): Promise<SubAgentsMemorySnapshot | undefined> {
+		const activeSession = this.sessions.getActiveSession()
+		if (!activeSession?.sdkHost.readSubAgentMemory) {
+			return undefined
+		}
+		try {
+			return await activeSession.sdkHost.readSubAgentMemory(activeSession.sessionId, subAgentId)
+		} catch (error) {
+			Logger.warn(`[SdkController] readSubAgentMemory failed: ${String(error)}`)
+			return undefined
+		}
 	}
 
 	/**

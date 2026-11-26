@@ -31,9 +31,14 @@ import {
 	type SessionRecord,
 	type StartSessionInput,
 	type StartSessionResult,
+	type SubAgentInfo,
+	type SubAgentsAbortResult,
+	type SubAgentsMemorySnapshot,
+	type SubAgentsSendResult,
 	type ToolExecutors,
 	toClineCoreStartInput,
 } from "@cline/core"
+import type * as LlmsProviders from "@cline/llms"
 import { RUNTIME_CONFIG_EXTENSION_KINDS, type ToolApprovalRequest, type ToolApprovalResult, type ToolPolicy } from "@cline/shared"
 import { StateManager } from "@/core/storage/StateManager"
 import type { VscodeTerminalManager } from "@/hosts/vscode/terminal/VscodeTerminalManager"
@@ -340,5 +345,27 @@ export class VscodeSessionHost implements SdkSessionHost {
 
 	subscribe(listener: (event: CoreSessionEvent) => void): () => void {
 		return this.inner.subscribe(listener)
+	}
+
+	// M3.2 subagent observability & interaction — pass-through to ClineCore.
+
+	async listSubAgents(sessionId: string): Promise<SubAgentInfo[]> {
+		return this.inner.subAgents.list({ sessionId })
+	}
+
+	async sendSubAgentMessage(sessionId: string, subAgentId: string, text: string): Promise<SubAgentsSendResult> {
+		return this.inner.subAgents.send({ sessionId, subAgentId, text })
+	}
+
+	async abortSubAgent(sessionId: string, subAgentId: string, reason?: string): Promise<SubAgentsAbortResult> {
+		return this.inner.subAgents.abort({ sessionId, subAgentId, reason })
+	}
+
+	async readSubAgentConversation(sessionId: string, subAgentId: string): Promise<LlmsProviders.MessageWithMetadata[]> {
+		return this.inner.subAgents.readConversation({ sessionId, subAgentId })
+	}
+
+	async readSubAgentMemory(sessionId: string, subAgentId: string): Promise<SubAgentsMemorySnapshot> {
+		return this.inner.subAgents.readMemory({ sessionId, subAgentId })
 	}
 }

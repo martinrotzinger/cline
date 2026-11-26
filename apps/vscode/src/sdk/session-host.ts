@@ -19,7 +19,12 @@ import type {
 	SessionRecord,
 	StartSessionInput,
 	StartSessionResult,
+	SubAgentInfo,
+	SubAgentsAbortResult,
+	SubAgentsMemorySnapshot,
+	SubAgentsSendResult,
 } from "@cline/core"
+import type * as LlmsProviders from "@cline/llms"
 import type { AgentResult } from "@cline/shared"
 
 export interface SdkSessionHost {
@@ -60,6 +65,13 @@ export interface SdkSessionHost {
 	pendingPrompts(action: "delete", input: PendingPromptsDeleteInput): Promise<PendingPromptMutationResult>
 	subscribe(listener: (event: CoreSessionEvent) => void): () => void
 	updateSessionModel?(sessionId: string, modelId: string): Promise<void>
+	// M3.2 subagent observability & interaction (all optional: cloud hosts
+	// without subagent support simply omit them).
+	listSubAgents?(sessionId: string): Promise<SubAgentInfo[]>
+	sendSubAgentMessage?(sessionId: string, subAgentId: string, text: string): Promise<SubAgentsSendResult>
+	abortSubAgent?(sessionId: string, subAgentId: string, reason?: string): Promise<SubAgentsAbortResult>
+	readSubAgentConversation?(sessionId: string, subAgentId: string): Promise<LlmsProviders.MessageWithMetadata[]>
+	readSubAgentMemory?(sessionId: string, subAgentId: string): Promise<SubAgentsMemorySnapshot>
 }
 
 export type SdkInitialMessages = NonNullable<StartSessionInput["initialMessages"]>

@@ -45,6 +45,16 @@ service TaskService {
   rpc executeQuickWin(ExecuteQuickWinRequest) returns (Empty);
   // Deletes all task history
   rpc deleteAllTaskHistory(EmptyRequest) returns (DeleteAllTaskHistoryCount);
+  // Lists the subagents of the active session (running and recently settled, M3.2)
+  rpc listSubagents(EmptyRequest) returns (SubagentInfoArray);
+  // Sends a user message directly into one running subagent's own context
+  rpc sendSubagentMessage(SubagentIdRequest) returns (SubagentDeliveryResult);
+  // Cancels one running subagent without touching the parent task
+  rpc cancelSubagent(SubagentIdRequest) returns (SubagentCancelResult);
+  // Reads one subagent's own conversation (live while running, persisted after)
+  rpc getSubagentConversation(SubagentIdRequest) returns (SubagentConversation);
+  // Reads the persistent memory attached to one subagent (kline topics + its context package)
+  rpc getSubagentMemory(SubagentIdRequest) returns (SubagentMemory);
 }
 
 // Request message for creating a new task
@@ -157,4 +167,74 @@ message ExecuteQuickWinRequest {
 // Results returned when deleting all task history
 message DeleteAllTaskHistoryCount {
   int32 tasks_deleted = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Subagent observability & interaction (M3.2)
+// ---------------------------------------------------------------------------
+
+// Identifies one subagent of a task/session
+message SubagentIdRequest {
+  // Subagent id (falls back to matching by conversation id)
+  string subagent_id = 1;
+  // Text the user wants to deliver to the subagent (sendSubagentMessage only)
+  string text = 2;
+  // Session holding the subagent; defaults to the active session
+  optional string session_id = 3;
+}
+
+// One flattened message of a subagent's own conversation
+message SubagentChatMessage {
+  // user | assistant | system
+  string role = 1;
+  // Flattened text content (tool calls/results inline as [tool_use ...] markers)
+  string text = 2;
+  // Message timestamp (ms since epoch, 0 when unknown)
+  int64 ts = 3;
+  // Structured tool calls/results for rich rendering (JSON, optional)
+  string meta_json = 4;
+}
+
+// A subagent's own conversation (its isolated LLM context)
+message SubagentConversation {
+  repeated SubagentChatMessage messages = 1;
+  string conversation_id = 2;
+  // "live" (running agent snapshot) or "persisted" (stored transcript)
+  string source = 3;
+}
+
+message SubagentDeliveryResult {
+  // False when the subagent already finished (message dropped, not rerouted)
+  bool delivered = 1;
+}
+
+message SubagentCancelResult {
+  // False when the subagent was not running anymore
+  bool aborted = 1;
+}
+
+message SubagentInfo {
+  string subagent_id = 1;
+  string conversation_id = 2;
+  string parent_agent_id = 3;
+  // context | worker
+  string role = 4;
+  string task = 5;
+  bool running = 6;
+}
+
+message SubagentInfoArray {
+  repeated SubagentInfo subagents = 1;
+}
+
+// Persistent memory attached to one subagent (kline store of the session)
+message SubagentMemory {
+  // kline topic index markdown
+  string topic_index = 1;
+  // kline active context markdown (incl. binding decisions)
+  string active_context = 2;
+  // kline:// references linked to this subagent's context package
+  repeated string package_refs = 3;
+  // Full context package JSON when resolvable for this subagent
+  string package_json = 4;
 }

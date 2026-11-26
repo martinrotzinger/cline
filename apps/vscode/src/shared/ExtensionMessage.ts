@@ -334,6 +334,15 @@ export interface SubagentStatusItem {
 	latestToolCall?: string
 	result?: string
 	error?: string
+	/** M3.2: subagent id once the runtime reported its identity (enables open/send/cancel). */
+	subAgentId?: string
+	conversationId?: string
+	/** context | worker */
+	role?: string
+	/** Context package the worker received (kline observability). */
+	contextPackageId?: string
+	/** Id of the context agent that prepared the package, if one ran (M3.2). */
+	contextSubAgentId?: string
 }
 
 export interface ClineSaySubagentStatus {

@@ -1552,6 +1552,17 @@ function translateAgentEvent(event: AgentEvent, state: MessageTranslatorState): 
 					// Apply progress from the update payload if available
 					const updateData = event.update as Record<string, unknown> | undefined
 					if (updateData) {
+						// M3.2 identity: pins the status item to the live subagent
+						// control (per-agent transcript, messaging, cancellation).
+						if (updateData.kind === "identity") {
+							if (typeof updateData.subAgentId === "string") entry.subAgentId = updateData.subAgentId
+							if (typeof updateData.conversationId === "string") entry.conversationId = updateData.conversationId
+							if (typeof updateData.role === "string") entry.role = updateData.role
+							if (typeof updateData.contextPackageId === "string")
+								entry.contextPackageId = updateData.contextPackageId
+							if (typeof updateData.contextSubAgentId === "string")
+								entry.contextSubAgentId = updateData.contextSubAgentId
+						}
 						if (typeof updateData.toolCalls === "number") entry.toolCalls = updateData.toolCalls
 						if (typeof updateData.inputTokens === "number") entry.inputTokens = updateData.inputTokens
 						if (typeof updateData.outputTokens === "number") entry.outputTokens = updateData.outputTokens
