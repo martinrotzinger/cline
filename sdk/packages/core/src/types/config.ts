@@ -170,9 +170,13 @@ export interface CoreCompactionConfig {
 	/**
 	 * Kline-specific options. `rootDir` overrides where the thematic context
 	 * store lives; by default it is `{sessionDataDir}/{sessionId}/kline`.
+	 * `contextPreparation` selects the delegation pipeline (M3.1): "package"
+	 * (variant B, default) runs a dedicated context agent per delegated task;
+	 * "self-retrieval" (variant C) lets the worker assemble its own context.
 	 */
 	kline?: {
 		rootDir?: string;
+		contextPreparation?: "package" | "self-retrieval";
 	};
 	compact?: (
 		context: CoreCompactionContext,

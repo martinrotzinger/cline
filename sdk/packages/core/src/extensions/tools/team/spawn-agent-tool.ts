@@ -23,6 +23,7 @@ import {
 	createDelegatedAgent,
 	type DelegatedAgentConfigProvider,
 } from "./delegated-agent";
+import type { ContextPreparationMode } from "./context-preparation";
 import {
 	buildSubAgentResultEnvelope,
 	type BuildSubAgentResultEnvelopeInput,
@@ -41,6 +42,19 @@ export const SpawnAgentInputSchema = z.object({
 
 export type SpawnAgentInput = z.infer<typeof SpawnAgentInputSchema>;
 
+/**
+ * Result of the optional context-preparation step (M3.1, variant B). When
+ * preparation fails, the hook returns a fallback (`mode:
+ * "self-retrieval"`) with the failure in `warnings` — never a fake package.
+ */
+export interface PreparedWorkerContext {
+	/** Rendered initial task for the worker (mandatory block + package). */
+	workerTask: string;
+	packageId?: string;
+	mode: ContextPreparationMode;
+	warnings: string[];
+}
+
 export interface SpawnAgentOutput {
 	/**
 	 * The parent-facing result: a JSON result envelope
@@ -57,6 +71,13 @@ export interface SpawnAgentOutput {
 	};
 	/** Structured envelope (same content as `text`). */
 	envelope?: SubAgentResultEnvelope;
+	/** Context-preparation provenance (variant B/C) for parent and UI. */
+	contextPreparation?: {
+		status: "completed" | "failed" | "skipped" | "disabled";
+		mode: ContextPreparationMode;
+		packageId?: string;
+		warnings: string[];
+	};
 }
 
 export interface SubAgentStartContext {
@@ -64,6 +85,13 @@ export interface SubAgentStartContext {
 	conversationId: string;
 	parentAgentId: string;
 	input: SpawnAgentInput;
+	/**
+	 * Agent role in the delegation pipeline (M3.3 observability): the context
+	 * agent prepares packages, the worker executes the task.
+	 */
+	role?: "context" | "worker";
+	/** Persisted context package handed to the worker (variant B). */
+	contextPackageId?: string;
 }
 
 export interface SubAgentEndContext {
@@ -74,6 +102,8 @@ export interface SubAgentEndContext {
 	result?: SpawnAgentOutput;
 	agentResult?: AgentResult;
 	error?: Error;
+	role?: "context" | "worker";
+	contextPackageId?: string;
 }
 
 export interface SpawnAgentToolConfig {
@@ -134,6 +164,18 @@ export interface SpawnAgentToolConfig {
 		parentAgentId: string;
 		task: string;
 	}) => BuildSubAgentResultEnvelopeInput["consolidator"] | undefined;
+	/**
+	 * Optional context-preparation step (M3.1, variant B): runs before the
+	 * worker and returns the rendered worker task (mandatory facts + context
+	 * package). Returning undefined or throwing degrades to variant C
+	 * (worker self-retrieval) with the failure recorded in the output —
+	 * never a fake package.
+	 */
+	prepareContext?: (input: {
+		task: string;
+		input: SpawnAgentInput;
+		context: AgentToolContext;
+	}) => Promise<PreparedWorkerContext | undefined> | PreparedWorkerContext | undefined;
 }
 
 /**
@@ -154,6 +196,37 @@ export function createSpawnAgentTool(
 		description: `Spawn a sub-agent with custom instructions for a specialized task. Waits for the sub-agent to finish and returns its result before your next step.`,
 		inputSchema: zodToJsonSchema(SpawnAgentInputSchema),
 		execute: async (input, context) => {
+			// Context preparation (variant B) runs before the worker is created:
+			// one step per delegated task, never per tool call.
+			let prepared: PreparedWorkerContext | undefined;
+			let contextPreparation: SpawnAgentOutput["contextPreparation"];
+			if (config.prepareContext) {
+				try {
+					prepared = await config.prepareContext({
+						task: input.task,
+						input,
+						context,
+					});
+					contextPreparation = prepared
+						? {
+								status: prepared.mode === "package" ? "completed" : "disabled",
+								mode: prepared.mode,
+								packageId: prepared.packageId,
+								warnings: prepared.warnings,
+							}
+						: undefined;
+				} catch (error) {
+					// Controlled fallback to variant C — clearly recorded, never
+					// pretending the package exists.
+					const message =
+						error instanceof Error ? error.message : String(error);
+					contextPreparation = {
+						status: "failed",
+						mode: "self-retrieval",
+						warnings: [`context preparation failed: ${message}`],
+					};
+				}
+			}
 			const tools = config.createSubAgentTools
 				? await config.createSubAgentTools(input, context)
 				: (config.subAgentTools ?? []);
@@ -181,13 +254,15 @@ export function createSpawnAgentTool(
 						conversationId,
 						parentAgentId,
 						input,
+						role: "worker",
+						contextPackageId: prepared?.packageId,
 					});
 				} catch {
 					// Best-effort observer callback.
 				}
 			}
 			try {
-				const result = await subAgent.run(input.task);
+				const result = await subAgent.run(prepared?.workerTask ?? input.task);
 				// The parent receives the result envelope: the subagent's
 				// complete self-authored report plus resolvable references.
 				// Nothing is clamped here; oversized single results are handled
@@ -214,6 +289,7 @@ export function createSpawnAgentTool(
 						outputTokens: result.usage.outputTokens,
 					},
 					envelope,
+					contextPreparation,
 				};
 				if (config.onSubAgentEnd) {
 					try {
@@ -224,6 +300,8 @@ export function createSpawnAgentTool(
 							input,
 							result: output,
 							agentResult: result,
+							role: "worker",
+							contextPackageId: prepared?.packageId,
 						});
 					} catch {
 						// Best-effort observer callback.

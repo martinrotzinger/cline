@@ -6,10 +6,17 @@ import {
 	ToolPresets,
 } from "../../../extensions/tools";
 import type {
+	PreparedWorkerContext,
 	SubAgentEndContext,
 	SubAgentStartContext,
 } from "../../../extensions/tools/team";
 import { createSpawnAgentTool } from "../../../extensions/tools/team";
+import {
+	buildApprovalConstraintsText,
+	buildSelfRetrievalTask,
+	runContextPreparation,
+} from "../../../extensions/tools/team/context-preparation";
+import { renderContextPackageForWorker } from "../../../extensions/context/kline/context-package";
 import { createKlineContextStore } from "../../../extensions/context/kline/kline-store";
 import { createKlineSubAgentConsolidator } from "../../../extensions/tools/team/subagent-result";
 import { buildTelemetryAgentIdentity } from "../../../services/agent-events";
@@ -20,6 +27,7 @@ import {
 } from "../../../services/telemetry/core-events";
 import type { CoreSessionConfig } from "../../../types/config";
 import type { ActiveSession } from "../../../types/session";
+import type { DelegatedAgentConfigProvider } from "../../../extensions/tools/team/delegated-agent";
 
 export type SubAgentStartTracker = Map<
 	string,
@@ -131,6 +139,41 @@ export function createSessionSpawnTool(
 		config,
 		rootSessionId,
 	);
+	const delegatedConfigProvider: DelegatedAgentConfigProvider = {
+		getRuntimeConfig: () =>
+			deps
+				.getSession(rootSessionId)
+				?.runtime.delegatedAgentConfigProvider?.getRuntimeConfig() ?? {
+				providerId: config.providerId,
+				modelId: config.modelId,
+				cwd: config.cwd,
+				apiKey: config.apiKey,
+				baseUrl: config.baseUrl,
+				headers: config.headers,
+				providerConfig: config.providerConfig,
+				knownModels: config.knownModels,
+				thinking: config.thinking,
+				maxIterations: config.maxIterations,
+				hooks: config.hooks,
+				extensions: config.extensions,
+				logger: config.logger,
+				telemetry: config.telemetry,
+			},
+		getConnectionConfig: () =>
+			deps
+				.getSession(rootSessionId)
+				?.runtime.delegatedAgentConfigProvider?.getConnectionConfig() ?? {
+				providerId: config.providerId,
+				modelId: config.modelId,
+				apiKey: config.apiKey,
+				baseUrl: config.baseUrl,
+				headers: config.headers,
+				providerConfig: config.providerConfig,
+				knownModels: config.knownModels,
+				thinking: config.thinking,
+			},
+		updateConnectionDefaults: () => {},
+	};
 	const createSubAgentTools = () => {
 		const tools: AgentTool[] = config.enableTools
 			? createBuiltinTools({
@@ -147,43 +190,11 @@ export function createSessionSpawnTool(
 		}
 		return filterDisabledTools(tools);
 	};
-
+	const klineEnabled =
+		config.compaction?.enabled === true &&
+		config.compaction?.strategy === "kline";
 	return createSpawnAgentTool({
-		configProvider: {
-			getRuntimeConfig: () =>
-				deps
-					.getSession(rootSessionId)
-					?.runtime.delegatedAgentConfigProvider?.getRuntimeConfig() ?? {
-					providerId: config.providerId,
-					modelId: config.modelId,
-					cwd: config.cwd,
-					apiKey: config.apiKey,
-					baseUrl: config.baseUrl,
-					headers: config.headers,
-					providerConfig: config.providerConfig,
-					knownModels: config.knownModels,
-					thinking: config.thinking,
-					maxIterations: config.maxIterations,
-					hooks: config.hooks,
-					extensions: config.extensions,
-					logger: config.logger,
-					telemetry: config.telemetry,
-				},
-			getConnectionConfig: () =>
-				deps
-					.getSession(rootSessionId)
-					?.runtime.delegatedAgentConfigProvider?.getConnectionConfig() ?? {
-					providerId: config.providerId,
-					modelId: config.modelId,
-					apiKey: config.apiKey,
-					baseUrl: config.baseUrl,
-					headers: config.headers,
-					providerConfig: config.providerConfig,
-					knownModels: config.knownModels,
-					thinking: config.thinking,
-				},
-			updateConnectionDefaults: () => {},
-		},
+		configProvider: delegatedConfigProvider,
 		createSubAgentTools,
 		// M3: no result budget — the parent receives the subagent's complete
 		// report; oversized single results are guarded by the tool's
@@ -191,23 +202,115 @@ export function createSessionSpawnTool(
 		// With kline enabled the full result is additionally archived in the
 		// session's kline store and consolidated into the thematic memory via
 		// the validated applyExtraction path.
-		consolidatorFactory:
-			config.compaction?.enabled === true &&
-			config.compaction?.strategy === "kline"
-				? ({ subAgentId, conversationId, parentAgentId }) =>
-						createKlineSubAgentConsolidator({
-							store: createKlineContextStore({
-								sessionId: rootSessionId,
-								...(config.compaction?.kline?.rootDir
-									? { rootDir: config.compaction.kline.rootDir }
-									: {}),
-							}),
+		consolidatorFactory: klineEnabled
+			? ({ subAgentId, conversationId, parentAgentId }) =>
+					createKlineSubAgentConsolidator({
+						store: createKlineContextStore({
 							sessionId: rootSessionId,
-							parentAgentId,
-							subAgentId,
-							conversationId,
-						})
-				: undefined,
+							...(config.compaction?.kline?.rootDir
+								? { rootDir: config.compaction.kline.rootDir }
+								: {}),
+						}),
+						sessionId: rootSessionId,
+						parentAgentId,
+						subAgentId,
+						conversationId,
+					})
+			: undefined,
+		// M3.1 (variant B): a dedicated context agent prepares a persisted
+		// ContextPackage per delegated task. Variant C (worker self-retrieval)
+		// is the explicit config/fallback path. Preparation runs once per
+		// delegation — never per tool call.
+		prepareContext: klineEnabled
+			? ({ task, context }) => runSessionContextPreparation({
+					deps,
+					config,
+					rootSessionId,
+					delegatedConfigProvider,
+					toolExecutors,
+					task,
+					parentAgentId: context.agentId,
+					abortSignal: context.signal,
+					onEvent: lifecycle.onSubAgentEvent,
+					mode: config.compaction?.kline?.contextPreparation ?? "package",
+				})
+			: undefined,
 		...lifecycle,
 	}) as AgentTool;
+}
+
+/** Context-preparation step for one delegation (kline sessions). */
+async function runSessionContextPreparation(input: {
+	deps: SpawnToolDeps;
+	config: CoreSessionConfig;
+	rootSessionId: string;
+	delegatedConfigProvider: DelegatedAgentConfigProvider;
+	toolExecutors?: Partial<ToolExecutors>;
+	task: string;
+	parentAgentId: string;
+	abortSignal?: AbortSignal;
+	onEvent: (event: AgentEvent) => void;
+	mode: "package" | "self-retrieval";
+}): Promise<PreparedWorkerContext | undefined> {
+	const { config, rootSessionId } = input;
+	const store = createKlineContextStore({
+		sessionId: rootSessionId,
+		...(config.compaction?.kline?.rootDir
+			? { rootDir: config.compaction.kline.rootDir }
+			: {}),
+	});
+	if (input.mode === "self-retrieval") {
+		return {
+			workerTask: input.task,
+			mode: "self-retrieval",
+			warnings: [],
+		};
+	}
+	// Read-only file tools for the context agent (project inspection). Reuse
+	// the exact builtin executors — read_files resolves kline:// references.
+	const fileTools = config.enableTools
+		? createBuiltinTools({
+				cwd: config.cwd,
+				telemetry: config.telemetry,
+				...ToolPresets[resolveToolPresetName({ mode: config.mode })],
+				executors: input.toolExecutors,
+			}).filter((tool) =>
+				["read_files", "search_codebase"].includes(tool.name),
+			)
+		: [];
+	const outcome = await runContextPreparation({
+		task: input.task,
+		parentTaskId: rootSessionId,
+		parentAgentId: input.parentAgentId,
+		store,
+		configProvider: input.delegatedConfigProvider,
+		getParentMessages: () =>
+			input.deps.getSession(rootSessionId)?.agent.getMessages() ?? [],
+		fileTools,
+		maxIterations: config.maxIterations,
+		abortSignal: input.abortSignal,
+		onEvent: input.onEvent,
+		approvalConstraints: buildApprovalConstraintsText(),
+		mode: input.mode,
+	});
+	if (outcome.status === "completed" && outcome.package) {
+		return {
+			workerTask: renderContextPackageForWorker(outcome.package),
+			packageId: outcome.package.taskId,
+			mode: "package",
+			warnings: outcome.warnings,
+		};
+	}
+	if (outcome.status === "failed") {
+		// Controlled fallback to variant C, clearly recorded (§4.6).
+		return {
+			workerTask: buildSelfRetrievalTask({
+				task: input.task,
+				fallbackReason: outcome.error ?? "unknown error",
+			}),
+			mode: "self-retrieval",
+			warnings: outcome.warnings,
+		};
+	}
+	return undefined;
 }

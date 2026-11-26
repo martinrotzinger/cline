@@ -149,6 +149,12 @@ export interface KlineContextStore {
 			agentId: string,
 			messages: readonly MessageWithMetadata[],
 		): Promise<KlineOriginalRecord[]>;
+		/** All records for one agent across spans (with archived message). */
+		readAgentRecords(
+			agentId: string,
+		): Promise<
+			Array<KlineOriginalRecord & { message?: MessageWithMetadata }>
+		>;
 		validateRefs(refs: readonly string[]): Promise<Set<string>>;
 		resolveRef(
 			ref: string,
@@ -167,6 +173,8 @@ export interface KlineContextStore {
 		readTopicIndex(): Promise<string>;
 		readRecentEntries(maxEntriesPerTopic: number): Promise<string>;
 		readActiveContext(): Promise<string | undefined>;
+		/** Deterministic binding decisions (verified first). */
+		readBindingDecisions(): Promise<KlineBindingDecision[]>;
 		appendMetrics(record: KlineMetricsRecord): Promise<void>;
 	};
 }

@@ -569,6 +569,19 @@ export class KlineThematicStore {
 	}
 
 	/**
+	 * Deterministic binding decisions (verified first). Used by context
+	 * preparation so mandatory constraints never depend on semantic selection.
+	 */
+	async readBindingDecisions(): Promise<KlineBindingDecision[]> {
+		const state = await this.recoverAndLoadState();
+		const verified = state.decisions.filter((decision) => decision.verified);
+		const unverified = state.decisions.filter(
+			(decision) => !decision.verified,
+		);
+		return [...verified, ...unverified];
+	}
+
+	/**
 	 * Recent entry headers per topic (bounded) — extraction input for
 	 * contradiction/supersede detection.
 	 */

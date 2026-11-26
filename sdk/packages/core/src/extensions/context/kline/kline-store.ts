@@ -35,6 +35,8 @@ export function createKlineContextStore(options: {
 		originals: {
 			persistMessages: (agentId, messages) =>
 				originals.persistMessages(agentId, messages),
+			readAgentRecords: (agentId) =>
+				originals.readAgentRecords(agentId),
 			validateRefs: (refs) => originals.validateRefs(refs),
 			resolveRef: (ref) => originals.resolveRef(ref),
 			readRecord: (ref) => originals.readRecord(ref),

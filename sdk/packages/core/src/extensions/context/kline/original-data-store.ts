@@ -167,6 +167,59 @@ export class KlineOriginalDataStore {
 		return records;
 	}
 
+	/**
+	 * All persisted records for one agent across its spans, oldest span
+	 * first (span ids are sequence-prefixed). Includes the archived message
+	 * so callers can dedupe by message id without re-persisting transcripts.
+	 */
+	async readAgentRecords(
+		agentId: string,
+	): Promise<Array<KlineOriginalRecord & { message?: MessageWithMetadata }>> {
+		const index = this.loadIndex();
+		const safeAgentId = sanitizeToken(agentId);
+		const spanIds = Object.entries(index.spans)
+			.filter(([, span]) => span.agentId === safeAgentId)
+			.map(([spanId]) => spanId)
+			.sort();
+		const records: Array<
+			KlineOriginalRecord & { message?: MessageWithMetadata }
+		> = [];
+		for (const spanId of spanIds) {
+			const spanPath = join(this.originalsDir, `${spanId}.jsonl`);
+			if (!existsSync(spanPath)) {
+				continue;
+			}
+			try {
+				const raw = readFileSync(spanPath, "utf8");
+				for (const [offset, line] of raw.split("\n").entries()) {
+					const trimmed = line.trim();
+					if (!trimmed) {
+						continue;
+					}
+					try {
+						const parsed = JSON.parse(trimmed) as SpanLineRecord;
+						records.push({
+							ref: `${KLINE_REF_PREFIX}${safeAgentId}/${spanId}#L${parsed.line ?? offset + 1}`,
+							agentId: safeAgentId,
+							spanId,
+							line: parsed.line ?? offset + 1,
+							...(parsed.id ? { messageId: parsed.id } : {}),
+							role: parsed.role,
+							...(parsed.ts !== undefined ? { ts: parsed.ts } : {}),
+							absolutePath: spanPath,
+							...(parsed.message ? { message: parsed.message } : {}),
+						});
+					} catch {
+						// Corrupt line: skip.
+					}
+				}
+			} catch {
+				// Unreadable span: skip; references remain resolvable individually.
+			}
+		}
+		return records;
+	}
+
 	/** Subset of the given references that exist in the span registry. */
 	async validateRefs(refs: readonly string[]): Promise<Set<string>> {
 		const index = this.loadIndex();

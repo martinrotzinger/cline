@@ -27,9 +27,25 @@ export {
 } from "./projections";
 export * from "./runtime";
 export type {
+	PreparedWorkerContext,
 	SubAgentEndContext,
 	SubAgentStartContext,
 } from "./spawn-agent-tool";
+export {
+	buildApprovalConstraintsText,
+	buildContextAgentTask,
+	buildSelfRetrievalTask,
+	CONTEXT_AGENT_ROLE_PROMPT,
+	createHistorySearchTool,
+	createReadKlineContextTool,
+	createSaveContextPackageTool,
+	ParentHistorySnapshotter,
+	runContextPreparation,
+	type ContextPreparationMode,
+	type ContextPreparationOutcome,
+	type HistoryMatch,
+	type RunContextPreparationOptions,
+} from "./context-preparation";
 export {
 	type SubAgentResultEnvelope,
 	createKlineSubAgentConsolidator,
