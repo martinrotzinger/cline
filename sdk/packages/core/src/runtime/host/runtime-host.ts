@@ -478,6 +478,11 @@ export interface RestoreSessionResult {
 export interface ListSessionsOptions {
 	/** Only root sessions: excludes subagent and team-task child rows. */
 	rootOnly?: boolean;
+	/**
+	 * Only child rows (subagent / team-task runs) whose parentSessionId
+	 * matches — used to reconstruct the subagent registry on resume (M3.3).
+	 */
+	parentSessionId?: string;
 }
 
 /**

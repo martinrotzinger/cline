@@ -91,12 +91,30 @@ export interface RootSessionArtifacts {
 	manifest: SessionManifest;
 }
 
+/** Aggregate usage persisted for a finished subagent run. */
+export interface SubagentUsageStats {
+	inputTokens: number;
+	outputTokens: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	/** Total cost in dollars. */
+	totalCost?: number;
+}
+
 export interface UpsertSubagentInput {
 	agentId: string;
 	parentAgentId: string;
 	conversationId: string;
 	prompt?: string;
 	rootSessionId?: string;
+	/** Delegation pipeline role (M3.3): context agent vs worker. */
+	role?: "context" | "worker";
+	/** Persisted context package handed to the worker (variant B). */
+	contextPackageId?: string;
+	/** Aggregate usage of the finished run (stamped on end). */
+	usage?: SubagentUsageStats;
+	/** Model loop iterations of the finished run (stamped on end). */
+	iterations?: number;
 }
 
 /** SELECT clause that aliases snake_case columns to camelCase SessionRow keys. */

@@ -19,6 +19,7 @@ import {
 	zodToJsonSchema,
 } from "@cline/shared";
 import { z } from "zod";
+import type { ContextPreparationMode } from "./context-preparation";
 import {
 	createDelegatedAgent,
 	createDelegatedAgentRunControl,
@@ -26,10 +27,9 @@ import {
 	type DelegatedAgentConfigProvider,
 	type SubAgentControl,
 } from "./delegated-agent";
-import type { ContextPreparationMode } from "./context-preparation";
 import {
-	buildSubAgentResultEnvelope,
 	type BuildSubAgentResultEnvelopeInput,
+	buildSubAgentResultEnvelope,
 	type SubAgentResultEnvelope,
 } from "./subagent-result";
 
@@ -189,7 +189,10 @@ export interface SpawnAgentToolConfig {
 		task: string;
 		input: SpawnAgentInput;
 		context: AgentToolContext;
-	}) => Promise<PreparedWorkerContext | undefined> | PreparedWorkerContext | undefined;
+	}) =>
+		| Promise<PreparedWorkerContext | undefined>
+		| PreparedWorkerContext
+		| undefined;
 	/**
 	 * Called once per spawned subagent (workers and, via the preparation
 	 * step, context agents) with its live control handle (M3.2). The host
@@ -261,12 +264,15 @@ export function createSpawnAgentTool(
 			// consumed at the agent's model-request boundaries — a message
 			// never reaches the parent and never interrupts a running tool.
 			const agentAbortController = new AbortController();
-			const onParentAbort = () => agentAbortController.abort(context.signal?.reason);
+			const onParentAbort = () =>
+				agentAbortController.abort(context.signal?.reason);
 			if (context.signal) {
 				if (context.signal.aborted) {
 					onParentAbort();
 				} else {
-					context.signal.addEventListener("abort", onParentAbort, { once: true });
+					context.signal.addEventListener("abort", onParentAbort, {
+						once: true,
+					});
 				}
 			}
 
@@ -431,12 +437,17 @@ export function createSpawnAgentTool(
 								finishReason: "aborted",
 								model: {
 									id: config.configProvider.getConnectionConfig().modelId,
-									provider: config.configProvider.getConnectionConfig().providerId,
+									provider:
+										config.configProvider.getConnectionConfig().providerId,
 								},
 								startedAt: new Date(),
 								endedAt: new Date(),
 								durationMs: 0,
 							},
+							role: "worker",
+							...(prepared?.packageId
+								? { contextPackageId: prepared.packageId }
+								: {}),
 							error: error instanceof Error ? error : new Error(String(error)),
 						});
 					} catch {

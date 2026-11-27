@@ -515,7 +515,7 @@ export class UnifiedSessionPersistenceService {
 
 	async listSessions(
 		limit = 200,
-		options: { rootOnly?: boolean } = {},
+		options: { rootOnly?: boolean; parentSessionId?: string } = {},
 	): Promise<SessionRow[]> {
 		const requestedLimit = Math.max(1, Math.floor(limit));
 		const scanLimit = Math.min(requestedLimit * 5, 2000);
@@ -525,6 +525,7 @@ export class UnifiedSessionPersistenceService {
 			await this.adapter.listSessions({
 				limit: scanLimit,
 				rootOnly: options.rootOnly,
+				parentSessionId: options.parentSessionId,
 			})
 		).slice(0, requestedLimit);
 		// Resolve manifest titles concurrently and off-thread. Each row only needs

@@ -30,13 +30,129 @@ import {
 	makeSubSessionId,
 	makeTeamTaskSubSessionId,
 } from "../models/session-graph";
-import type { SessionRow, UpsertSubagentInput } from "../models/session-row";
+import type {
+	SessionRow,
+	SubagentUsageStats,
+	UpsertSubagentInput,
+} from "../models/session-row";
 import type { SessionManifestStore } from "../stores/session-manifest-store";
 
 const SpawnAgentInputSchema = z.looseObject({
 	task: z.string().optional(),
 	systemPrompt: z.string().optional(),
 });
+
+/**
+ * Metadata keys persisted on child rows so a resumed CLI can reconstruct the
+ * subagent registry (M3.3): role labels, the worker's context package link,
+ * and the finished run's aggregate usage. Optional fields are never written
+ * as undefined so JSON blobs stay clean.
+ */
+export function buildSubagentMetadata(input: {
+	role?: "context" | "worker";
+	contextPackageId?: string;
+	usage?: SubagentUsageStats;
+	iterations?: number;
+}): Record<string, unknown> {
+	const metadata: Record<string, unknown> = {};
+	if (input.role) {
+		metadata.subagentRole = input.role;
+	}
+	if (input.contextPackageId) {
+		metadata.contextPackageId = input.contextPackageId;
+	}
+	if (input.usage) {
+		metadata.subagentUsage = { ...input.usage };
+	}
+	if (typeof input.iterations === "number") {
+		metadata.subagentIterations = input.iterations;
+	}
+	return metadata;
+}
+
+/**
+ * Merge subagent identity/stats keys into an existing child-row metadata
+ * object. Existing keys win over undefined inputs; only provided values are
+ * updated, so nothing else (historyOrigin, title, …) is touched.
+ */
+export function mergeSubagentMetadata(
+	existing: Record<string, unknown> | null | undefined,
+	input: {
+		role?: "context" | "worker";
+		contextPackageId?: string;
+		usage?: SubagentUsageStats;
+		iterations?: number;
+	},
+): Record<string, unknown> {
+	return {
+		...(existing ?? {}),
+		...buildSubagentMetadata(input),
+	};
+}
+
+/** Read the persisted subagent metadata fields from a child row. */
+export function readSubagentMetadata(
+	metadata: Record<string, unknown> | null | undefined,
+): {
+	role?: "context" | "worker";
+	contextPackageId?: string;
+	usage?: SubagentUsageStats;
+	iterations?: number;
+} {
+	if (!metadata) return {};
+	const role = metadata.subagentRole;
+	const usage = metadata.subagentUsage;
+	const iterations = metadata.subagentIterations;
+	const contextPackageId = metadata.contextPackageId;
+	return {
+		role: role === "context" || role === "worker" ? role : undefined,
+		contextPackageId:
+			typeof contextPackageId === "string" && contextPackageId
+				? contextPackageId
+				: undefined,
+		usage:
+			usage && typeof usage === "object" && !Array.isArray(usage)
+				? (usage as SubagentUsageStats)
+				: undefined,
+		iterations:
+			typeof iterations === "number" ? (iterations as number) : undefined,
+	};
+}
+
+/**
+ * Aggregate usage for a finished subagent run: the tool-level result carries
+ * the authoritative totals; agentResult is the fallback (context agents only
+ * have it). Undefined when neither is present — the CLI then shows the stats
+ * as unavailable instead of inventing zeros.
+ */
+function resolveSubagentUsageStats(
+	context: SubAgentEndContext,
+): SubagentUsageStats | undefined {
+	// On error/abort paths the synthetic result carries zeroed usage — stamping
+	// it would show misleading zeros after restore. Leave stats unavailable.
+	if (context.error) return undefined;
+	const raw:
+		| {
+				inputTokens?: number;
+				outputTokens?: number;
+				cacheReadTokens?: number;
+				cacheWriteTokens?: number;
+				totalCost?: number;
+		  }
+		| undefined = context.result?.usage ?? context.agentResult?.usage;
+	if (!raw) return undefined;
+	return {
+		inputTokens: raw.inputTokens ?? 0,
+		outputTokens: raw.outputTokens ?? 0,
+		...(raw.cacheReadTokens !== undefined
+			? { cacheReadTokens: raw.cacheReadTokens }
+			: {}),
+		...(raw.cacheWriteTokens !== undefined
+			? { cacheWriteTokens: raw.cacheWriteTokens }
+			: {}),
+		...(raw.totalCost !== undefined ? { totalCost: raw.totalCost } : {}),
+	};
+}
 
 export class TeamChildSessionManager {
 	private readonly teamTaskSessionsByAgent = new Map<string, string[]>();
@@ -83,6 +199,8 @@ export class TeamChildSessionManager {
 			prompt: string;
 			startedAt: string;
 			messagesPath: string;
+			role?: "context" | "worker";
+			contextPackageId?: string;
 		},
 	): SessionRow {
 		const rootHistoryOrigin = readSessionHistoryOriginMetadata(root.metadata);
@@ -111,10 +229,13 @@ export class TeamChildSessionManager {
 			isSubagent: true,
 			prompt: opts.prompt,
 			metadata: resolveMetadataWithTitle({
-				metadata: withSessionHistoryOriginMetadata(undefined, {
-					mode: opts.mode,
-					version: rootHistoryOrigin?.version,
-				}),
+				metadata: withSessionHistoryOriginMetadata(
+					buildSubagentMetadata(opts),
+					{
+						mode: opts.mode,
+						version: rootHistoryOrigin?.version,
+					},
+				),
 				prompt: opts.prompt,
 			}),
 			hookPath: "",
@@ -178,6 +299,8 @@ export class TeamChildSessionManager {
 				prompt,
 				startedAt,
 				...artifactPaths,
+				role: input.role,
+				contextPackageId: input.contextPackageId,
 			});
 			await this.adapter.upsertSession(row);
 			this.manifestStore.initializeMessagesFile(
@@ -197,10 +320,13 @@ export class TeamChildSessionManager {
 			conversationId: input.conversationId,
 			prompt: existing.prompt ?? prompt ?? null,
 			metadata: resolveMetadataWithTitle({
-				metadata: withSessionHistoryOriginMetadata(existing.metadata, {
-					mode: "subagent",
-					version: readSessionHistoryOriginMetadata(root.metadata)?.version,
-				}),
+				metadata: withSessionHistoryOriginMetadata(
+					mergeSubagentMetadata(existing.metadata, input),
+					{
+						mode: "subagent",
+						version: readSessionHistoryOriginMetadata(root.metadata)?.version,
+					},
+				),
 				prompt: existing.prompt ?? prompt ?? null,
 			}),
 			expectedStatusLock: existing.statusLock,
@@ -375,6 +501,8 @@ export class TeamChildSessionManager {
 			conversationId: context.conversationId,
 			prompt: context.input.task,
 			rootSessionId,
+			role: context.role,
+			contextPackageId: context.contextPackageId,
 		});
 		if (!subSessionId) return;
 		await this.applySubagentStatusBySessionId(subSessionId, "running");
@@ -384,15 +512,36 @@ export class TeamChildSessionManager {
 		rootSessionId: string,
 		context: SubAgentEndContext,
 	): Promise<void> {
+		// Stamp identity (role, package link) and the finished run's aggregate
+		// stats into the row so a resumed CLI can label the restored agent and
+		// show real usage numbers (M3.3).
+		const usage = resolveSubagentUsageStats(context);
 		const subSessionId = await this.upsertSubagentSession({
 			agentId: context.subAgentId,
 			parentAgentId: context.parentAgentId,
 			conversationId: context.conversationId,
 			prompt: context.input.task,
 			rootSessionId,
+			role: context.role,
+			contextPackageId: context.contextPackageId,
+			usage,
+			iterations: context.result?.iterations ?? context.agentResult?.iterations,
 		});
 		if (!subSessionId) return;
 		if (context.error) {
+			// Preserve everything the agent produced before the failure: the
+			// spawn tool snapshots the transcript into agentResult on error
+			// paths, so persist it like a successful run's transcript.
+			const persistedMessages = this.toPersistedMessages(
+				context.agentResult?.messages,
+				context.agentResult,
+			);
+			if (persistedMessages) {
+				await this.manifestStore.persistSessionMessages(
+					subSessionId,
+					persistedMessages,
+				);
+			}
 			await this.applySubagentStatusBySessionId(subSessionId, "failed");
 			return;
 		}

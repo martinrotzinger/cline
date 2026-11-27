@@ -43,10 +43,10 @@ import type {
 	RuntimeHostSubscribeOptions,
 	SessionConnectionRuntimeService,
 	SessionModelRuntimeService,
-	SubAgentsServiceApi,
 	SessionUsageRuntimeService,
 	StartSessionInput,
 	StartSessionResult,
+	SubAgentsServiceApi,
 } from "./runtime/host/runtime-host";
 import {
 	FeatureFlagsService,
@@ -60,7 +60,7 @@ import {
 	type SessionDisplayMessage,
 } from "./session/display-messages";
 import type { CoreSessionEvent } from "./types/events";
-import type { SessionHistoryRecord } from "./types/sessions";
+import type { SessionHistoryRecord, SessionRecord } from "./types/sessions";
 
 export type {
 	ClineAutomationEventIngressResult,
@@ -467,6 +467,20 @@ export class ClineCore {
 		options: Omit<ClineCoreListHistoryOptions, "limit"> = {},
 	): Promise<SessionHistoryRecord[]> =>
 		await this.listHistory({ ...options, limit });
+	/**
+	 * Lists the child sessions (subagent / team-task runs) of one root session.
+	 *
+	 * Used to reconstruct the subagent registry when a session is resumed
+	 * (M3.3): the CLI maps these rows back into read-only subagent snapshots.
+	 *
+	 * @param parentSessionId The root session whose child runs to list
+	 * @param limit Maximum number of rows to return (defaults to 200)
+	 */
+	listSubagentSessions = async (
+		parentSessionId: string,
+		limit = 200,
+	): Promise<SessionRecord[]> =>
+		await this.host.listSessions(limit, { parentSessionId });
 	/**
 	 * Permanently deletes a session and all its associated data.
 	 *

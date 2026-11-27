@@ -1,4 +1,6 @@
 import type { AgentEvent, AgentTool } from "@cline/shared";
+import { renderContextPackageForWorker } from "../../../extensions/context/kline/context-package";
+import { createKlineContextStore } from "../../../extensions/context/kline/kline-store";
 import {
 	createBuiltinTools,
 	resolveToolPresetName,
@@ -10,15 +12,16 @@ import type {
 	SubAgentEndContext,
 	SubAgentStartContext,
 } from "../../../extensions/tools/team";
-import type { SubAgentControl } from "../../../extensions/tools/team/delegated-agent";
 import { createSpawnAgentTool } from "../../../extensions/tools/team";
 import {
 	buildApprovalConstraintsText,
 	buildSelfRetrievalTask,
 	runContextPreparation,
 } from "../../../extensions/tools/team/context-preparation";
-import { renderContextPackageForWorker } from "../../../extensions/context/kline/context-package";
-import { createKlineContextStore } from "../../../extensions/context/kline/kline-store";
+import type {
+	DelegatedAgentConfigProvider,
+	SubAgentControl,
+} from "../../../extensions/tools/team/delegated-agent";
 import { createKlineSubAgentConsolidator } from "../../../extensions/tools/team/subagent-result";
 import { buildTelemetryAgentIdentity } from "../../../services/agent-events";
 import { filterDisabledTools } from "../../../services/global-settings";
@@ -28,7 +31,6 @@ import {
 } from "../../../services/telemetry/core-events";
 import type { CoreSessionConfig } from "../../../types/config";
 import type { ActiveSession } from "../../../types/session";
-import type { DelegatedAgentConfigProvider } from "../../../extensions/tools/team/delegated-agent";
 
 export type SubAgentStartTracker = Map<
 	string,
@@ -235,19 +237,20 @@ export function createSessionSpawnTool(
 		// is the explicit config/fallback path. Preparation runs once per
 		// delegation — never per tool call.
 		prepareContext: klineEnabled
-			? ({ task, context }) => runSessionContextPreparation({
-					deps,
-					config,
-					rootSessionId,
-					delegatedConfigProvider,
-					toolExecutors,
-					task,
-					parentAgentId: context.agentId,
-					abortSignal: context.signal,
-					onEvent: lifecycle.onSubAgentEvent,
-					lifecycle,
-					mode: config.compaction?.kline?.contextPreparation ?? "package",
-				})
+			? ({ task, context }) =>
+					runSessionContextPreparation({
+						deps,
+						config,
+						rootSessionId,
+						delegatedConfigProvider,
+						toolExecutors,
+						task,
+						parentAgentId: context.agentId,
+						abortSignal: context.signal,
+						onEvent: lifecycle.onSubAgentEvent,
+						lifecycle,
+						mode: config.compaction?.kline?.contextPreparation ?? "package",
+					})
 			: undefined,
 		...lifecycle,
 	}) as AgentTool;
@@ -295,9 +298,7 @@ async function runSessionContextPreparation(input: {
 				telemetry: config.telemetry,
 				...ToolPresets[resolveToolPresetName({ mode: config.mode })],
 				executors: input.toolExecutors,
-			}).filter((tool) =>
-				["read_files", "search_codebase"].includes(tool.name),
-			)
+			}).filter((tool) => ["read_files", "search_codebase"].includes(tool.name))
 		: [];
 	// Observability (M3.3): run the context agent through the same lifecycle
 	// path as workers (telemetry + handleSubAgentStart/End persistence) so it
@@ -358,7 +359,7 @@ async function runSessionContextPreparation(input: {
 						outcome.status === "completed"
 							? `context package ${outcome.package?.taskId ?? ""} prepared`
 							: `context preparation failed: ${outcome.error ?? "unknown"}`,
-					iterations: 0,
+					iterations: outcome.agentResult?.iterations ?? 0,
 					finishReason: outcome.status === "completed" ? "completed" : "error",
 					usage: {
 						inputTokens: outcome.usage?.inputTokens ?? 0,
