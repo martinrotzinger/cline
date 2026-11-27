@@ -159,6 +159,23 @@ const isGenerating = explanationInfo.status === "generating" && !wasCancelled
 
 **Backend side:** When streaming is cancelled, clean up properly (close tabs, clear comments, etc.) by checking `taskState.abort` after the streaming function returns.
 
+## Webview Validation
+
+After modifying VS Code webview components:
+
+- Run TypeScript checks and run Biome checks on all modified files.
+- Do not assume that a successful TypeScript check guarantees syntactically valid TSX for all tooling — tsc's error recovery can accept constructs Biome's parser rejects.
+- When Biome reports parser errors, inspect the surrounding JSX structure, including preceding component and fragment boundaries — the reported location is often downstream of the real divergence.
+- Complete both checks before committing. The pre-commit hook only runs Biome; webview tsc is not a commit gate.
+
+## Shell Exit Code Validation
+
+When checking build, test, or type-check results:
+
+- Never infer the exit status of a command from `$?` after piping its output through `head`, `tail`, or another process — that reports the filter's status, not the tool's.
+- Prefer redirecting output to a log file and checking the original command's exit status, or use `set -o pipefail` where supported.
+- Distinguish tool failures from output-filtering failures.
+
 ## Debug Harness: clear inherited VSCode/Electron env vars before launching
 
 The debug harness (`apps/vscode/src/dev/debug-harness/server.ts`) launches a child
