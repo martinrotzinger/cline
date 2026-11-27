@@ -49,6 +49,7 @@ import {
 	type SubAgentRegistry,
 	type SubAgentSnapshot,
 } from "../subagents/subagent-registry";
+import { buildRestoredSubAgentSnapshots } from "../subagents/subagent-restore";
 import { compactInteractiveMessages } from "./compaction";
 import {
 	createInteractiveExitSummary,
@@ -420,6 +421,10 @@ export function createInteractiveSessionRuntime(input: {
 			return;
 		}
 		applyStartedSession(started);
+		// Historical subagents (M3.3): rebuild read-only snapshots from the
+		// persisted child-session rows so the subagents view shows agents from
+		// before the previous process exited. Best-effort.
+		await restoreSubAgentsFromDisk(started.sessionId);
 	};
 
 	const ensureReady = async (): Promise<void> => {
@@ -842,6 +847,37 @@ export function createInteractiveSessionRuntime(input: {
 		await stopCurrentSession();
 		await startResumedSession(sessionId, messages);
 		return messages;
+	};
+
+	/**
+	 * Rebuild the subagent registry from persisted child-session rows after a
+	 * resume (M3.3): historical agents appear read-only ("restored") with
+	 * status/role/task/usage and a rebuilt transcript. Best-effort — any
+	 * failure leaves the registry empty; live events keep working.
+	 */
+	const restoreSubAgentsFromDisk = async (sessionId: string): Promise<void> => {
+		const manager = sessionManager;
+		if (!manager || !sessionId) return;
+		try {
+			const rows = await manager.listSubagentSessions(sessionId);
+			const snaps = await buildRestoredSubAgentSnapshots({
+				rows,
+				readTranscript: (childSessionId) =>
+					manager.readMessages(childSessionId) as Promise<
+						MessageWithMetadata[]
+					>,
+			});
+			if (snaps.length > 0) {
+				subAgentRegistry.restoreSnapshots(snaps);
+				notifySubAgentListeners();
+			}
+		} catch (error) {
+			input.config.logger?.log?.("Failed to restore subagent sessions", {
+				sessionId,
+				error,
+				severity: "warn",
+			});
+		}
 	};
 
 	const compactCurrentSession = async (): Promise<{

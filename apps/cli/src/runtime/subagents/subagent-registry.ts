@@ -7,13 +7,26 @@
 // tool. The registry folds those events into per-subagent snapshots that the
 // TUI subagents view renders (live streaming transcript, status, usage).
 //
+// Restored sessions (M3.3): when a CLI session is resumed, the interactive
+// runtime rebuilds read-only snapshots from the persisted child-session rows
+// via {@link SubAgentRegistry.restoreSnapshots}. Restored snapshots are
+// flagged `restored`, never report status "running" (a stale running row was
+// interrupted by the previous process exit → "interrupted"), and may have
+// `usage: undefined` when no stats were persisted — the UI renders that as
+// "unavailable" instead of inventing zeros.
+//
 // Pure and synchronous: the interactive runtime owns it, feeds it events
 // before they reach the UI, and exposes snapshots via a subscription API.
 // ---------------------------------------------------------------------------
 
 import type { AgentEvent } from "@cline/core";
 
-export type SubAgentStatus = "running" | "completed" | "failed" | "cancelled";
+export type SubAgentStatus =
+	| "running"
+	| "completed"
+	| "failed"
+	| "cancelled"
+	| "interrupted";
 
 export type SubAgentTranscriptKind = "text" | "reasoning" | "tool" | "status";
 
@@ -53,7 +66,36 @@ export interface SubAgentSnapshot {
 	/** Latest non-empty assistant text (for the list preview). */
 	lastText?: string;
 	iterations: number;
-	usage: SubAgentUsage;
+	/**
+	 * Aggregate usage. Always present for live snapshots (starts at zero);
+	 * `undefined` for restored agents without persisted stats — display
+	 * "unavailable" rather than zeros.
+	 */
+	usage?: SubAgentUsage;
+	entries: SubAgentTranscriptEntry[];
+	/**
+	 * True when the snapshot was reconstructed from persisted child-session
+	 * rows on resume rather than folded from live events.
+	 */
+	restored?: boolean;
+}
+
+/**
+ * Read-only snapshot reconstructed from persisted child-session rows on
+ * resume (M3.3). Entries are rebuilt from the persisted transcript; status is
+ * coerced so a restored agent never renders as running.
+ */
+export interface RestoredSubAgentSnapshot {
+	subAgentId: string;
+	parentAgentId?: string;
+	status?: SubAgentStatus;
+	role?: "context" | "worker";
+	task?: string;
+	firstSeenAt?: number;
+	lastActivityAt?: number;
+	lastText?: string;
+	iterations?: number;
+	usage?: SubAgentUsage;
 	entries: SubAgentTranscriptEntry[];
 }
 
@@ -88,6 +130,14 @@ export interface SubAgentRegistry {
 	applyLiveInfo(infos: SubAgentLiveInfo[]): void;
 	/** Record a user direct message in the subagent transcript. */
 	recordUserMessage(subAgentId: string, text: string): void;
+	/**
+	 * Insert snapshots reconstructed from persisted child-session rows after a
+	 * session resume (M3.3). Live snapshots win: an id that already exists is
+	 * left untouched. Restored snapshots are flagged, terminal-only (a stale
+	 * "running" status becomes "interrupted"), and keep `usage: undefined`
+	 * when no stats were persisted.
+	 */
+	restoreSnapshots(snaps: RestoredSubAgentSnapshot[]): void;
 	getSnapshots(): SubAgentSnapshot[];
 	getSnapshot(subAgentId: string): SubAgentSnapshot | undefined;
 	getVersion(): number;
@@ -115,7 +165,11 @@ function truncate(text: string, max: number): string {
 	return `${text.slice(0, max)}…`;
 }
 
-function describeToolCall(
+/**
+ * Human-readable one-line description of a tool call, shared by the live
+ * event folder and the transcript restore path.
+ */
+export function describeToolCall(
 	toolName: string | undefined,
 	input: unknown,
 ): string {
@@ -409,6 +463,9 @@ export function createSubAgentRegistry(): SubAgentRegistry {
 					outputTokens?: number;
 					cost?: number;
 				};
+				if (!snapshot.usage) {
+					snapshot.usage = { inputTokens: 0, outputTokens: 0, cost: 0 };
+				}
 				snapshot.usage.inputTokens += usageEvent.inputTokens ?? 0;
 				snapshot.usage.outputTokens += usageEvent.outputTokens ?? 0;
 				snapshot.usage.cost += usageEvent.cost ?? 0;
@@ -553,6 +610,37 @@ export function createSubAgentRegistry(): SubAgentRegistry {
 
 		getSnapshot(subAgentId) {
 			return subAgents.get(subAgentId);
+		},
+
+		restoreSnapshots(snaps) {
+			let changed = false;
+			for (const snap of snaps) {
+				const subAgentId = snap.subAgentId?.trim();
+				if (!subAgentId || subAgents.has(subAgentId)) continue;
+				// A restored agent can never be running: the process that ran it
+				// is gone. Stale "running" rows were interrupted by that exit.
+				const status =
+					!snap.status || snap.status === "running"
+						? "interrupted"
+						: snap.status;
+				subAgents.set(subAgentId, {
+					subAgentId,
+					parentAgentId: snap.parentAgentId ?? "",
+					status,
+					...(snap.role ? { role: snap.role } : {}),
+					...(snap.task ? { task: snap.task } : {}),
+					firstSeenAt: snap.firstSeenAt ?? Date.now(),
+					lastActivityAt: snap.lastActivityAt ?? snap.firstSeenAt ?? Date.now(),
+					...(snap.lastText ? { lastText: snap.lastText } : {}),
+					iterations: snap.iterations ?? 0,
+					// No usage → the view renders "unavailable" (never fake zeros).
+					...(snap.usage ? { usage: snap.usage } : {}),
+					entries: snap.entries,
+					restored: true,
+				});
+				changed = true;
+			}
+			if (changed) bump();
 		},
 
 		getVersion() {
