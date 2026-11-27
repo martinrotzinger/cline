@@ -371,6 +371,9 @@ async function runSessionContextPreparation(input: {
 						warnings: outcome.warnings,
 					},
 				},
+				// Persist the context agent's own transcript like a worker's (M3.2):
+				// without this the inspector finds no persisted transcript.
+				...(outcome.agentResult ? { agentResult: outcome.agentResult } : {}),
 			});
 		} catch {
 			// Observability must never break preparation.

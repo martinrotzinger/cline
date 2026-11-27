@@ -24,7 +24,7 @@ import {
 	type AgentTool,
 } from "@cline/shared";
 import { z } from "zod";
-import type { MessageWithMetadata } from "@cline/shared";
+import type { AgentResult, MessageWithMetadata } from "@cline/shared";
 import {
 	ContextPackageStore,
 	findInvalidPackageReferences,
@@ -518,6 +518,12 @@ export interface ContextPreparationOutcome {
 	warnings: string[];
 	conversationId?: string;
 	usage?: { inputTokens: number; outputTokens: number };
+	/**
+	 * The context agent's actual run result (incl. its own conversation).
+	 * M3.2: lets the lifecycle's end callback persist the context agent's
+	 * transcript exactly like a worker's, so the inspector can show it.
+	 */
+	agentResult?: AgentResult;
 }
 
 export interface RunContextPreparationOptions {
@@ -691,7 +697,14 @@ export async function runContextPreparation(
 			// report it so the caller can fall back to variant C explicitly.
 			const error = `context agent finished without calling save_context_package (finishReason: ${result.finishReason})`;
 			await persistFailure(options, error, conversationId, warnings);
-			return { status: "failed", mode, error, warnings, conversationId };
+			return {
+				status: "failed",
+				mode,
+				error,
+				warnings,
+				conversationId,
+				agentResult: result,
+			};
 		}
 		return {
 			status: "completed",
@@ -700,6 +713,7 @@ export async function runContextPreparation(
 			warnings,
 			conversationId,
 			usage: result.usage,
+			agentResult: result,
 		};
 	} catch (error) {
 		runControl.markSettled();
@@ -712,12 +726,38 @@ export async function runContextPreparation(
 		}
 		const message = error instanceof Error ? error.message : String(error);
 		await persistFailure(options, message, conversationId, warnings);
+		// Preserve everything the context agent produced before the failure:
+		// snapshot its transcript so the end callback can persist it (M3.2).
+		let agentResult: AgentResult | undefined;
+		try {
+			const messages = agent.getMessages();
+			const now = new Date();
+			const runtimeConfig = options.configProvider.getRuntimeConfig();
+			agentResult = {
+				text: message,
+				usage: { inputTokens: 0, outputTokens: 0 },
+				messages,
+				toolCalls: [],
+				iterations: 0,
+				finishReason: "error",
+				model: {
+					id: runtimeConfig.modelId ?? "unknown",
+					provider: runtimeConfig.providerId,
+				},
+				startedAt: now,
+				endedAt: now,
+				durationMs: 0,
+			};
+		} catch {
+			agentResult = undefined;
+		}
 		return {
 			status: "failed",
 			mode,
 			error: message,
 			warnings,
 			conversationId,
+			agentResult,
 		};
 	}
 }
