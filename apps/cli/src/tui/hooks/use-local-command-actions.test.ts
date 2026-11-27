@@ -22,6 +22,7 @@ function makeActions(
 		clearConversation: vi.fn(async () => {}),
 		openHelp: vi.fn(),
 		openHistory: vi.fn(),
+		openSubagents: vi.fn(),
 		exitCline: vi.fn(),
 		...overrides,
 	};

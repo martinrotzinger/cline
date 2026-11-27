@@ -24,7 +24,16 @@ describe("command palette", () => {
 		expect(labels).not.toContain("Toggle Plan/Act Mode");
 		expect(labels).not.toContain("Toggle Auto-Approve");
 		expect(labels).not.toContain("Create Session Fork");
-		expect(items.every((item) => item.shortcut.startsWith("Opt+"))).toBe(true);
+		// Palette shortcuts must be Opt+ (triggerable via the palette's own
+		// shortcut handling). "Ctrl+T" is the exception: the subagents view is
+		// bound globally in use-root-keyboard, so its palette entry only
+		// displays the binding.
+		expect(
+			items.every(
+				(item) =>
+					item.shortcut.startsWith("Opt+") || item.shortcut === "Ctrl+T",
+			),
+		).toBe(true);
 		expect(items.map((item) => item.shortcut)).not.toContain("Opt+?");
 	});
 

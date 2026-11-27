@@ -5,6 +5,7 @@ import type {
 	PendingPromptSnapshot,
 	PendingPromptSubmittedEvent,
 } from "../../runtime/session-events";
+import { isSubAgentEvent } from "../../runtime/subagents/subagent-registry";
 import { formatCliErrorMessage } from "../../utils/cline-pass-errors";
 import { resolveNonCompactionStatusLabel } from "../../utils/events";
 import { materializeGeneratedMedia } from "../../utils/generated-media";
@@ -125,6 +126,14 @@ export function useAgentEventHandlers(deps: AgentEventDeps) {
 
 	const handleAgentEvent = useCallback(
 		(event: AgentEvent) => {
+			// Subagent activity (events stamped with a parentAgentId) is rendered
+			// live in the subagents view, not in the main transcript. The main
+			// transcript shows the parent's own spawn_agent tool call plus the
+			// collected result. Usage events still pass through so session cost
+			// accounting includes delegated work.
+			if (isSubAgentEvent(event) && event.type !== "usage") {
+				return;
+			}
 			switch (event.type) {
 				case "iteration_start":
 					setIsRunning(true);

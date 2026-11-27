@@ -17,6 +17,7 @@ export interface LocalSlashCommandActionInput {
 	clearConversation: () => Promise<void>;
 	openHelp: () => void;
 	openHistory: () => void;
+	openSubagents: () => void;
 	exitCline: () => void;
 }
 
@@ -76,6 +77,10 @@ export function runLocalSlashCommandAction(
 	}
 	if (normalized === "history") {
 		input.openHistory();
+		return true;
+	}
+	if (normalized === "agents") {
+		input.openSubagents();
 		return true;
 	}
 	if (normalized === "quit") {

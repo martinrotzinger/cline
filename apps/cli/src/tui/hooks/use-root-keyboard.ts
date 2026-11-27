@@ -65,6 +65,8 @@ export function useRootKeyboard(input: {
 	onRestoreCheckpoint: () => Promise<void>;
 	onOpenCommandPalette: () => Promise<void>;
 	onCommandPaletteShortcut: (key: KeyEvent) => boolean;
+	/** Optional Ctrl+T shortcut to open the subagents view. */
+	onToggleSubagents?: () => void;
 }) {
 	const session = useSession();
 	const lastEscapeRef = useRef(0);
@@ -151,6 +153,11 @@ export function useRootKeyboard(input: {
 
 		if (key.ctrl && key.name === "p" && !session.isRunning) {
 			void input.onOpenCommandPalette();
+			return;
+		}
+
+		if (key.ctrl && key.name === "t" && input.onToggleSubagents) {
+			input.onToggleSubagents();
 			return;
 		}
 

@@ -87,6 +87,7 @@ import { deriveTerminalTitle } from "./utils/terminal-title";
 import { ChatView } from "./views/chat-view";
 import { HomeView } from "./views/home-view";
 import { type OnboardingResult, OnboardingView } from "./views/onboarding";
+import { SubagentsDialogContent } from "./views/subagents-view";
 
 function isChatBackedStartupTarget(
 	target: TuiStartupTarget | undefined,
@@ -264,6 +265,20 @@ function App(props: TuiProps) {
 		},
 		[dialog, termHeight],
 	);
+
+	const openSubagents = useCallback(() => {
+		void dialog
+			.choice<void>({
+				size: "large",
+				style: { maxHeight: termHeight - 2 },
+				content: (ctx: ChoiceContext<void>) => (
+					<SubagentsDialogContent {...ctx} api={props.subagents} />
+				),
+			})
+			.then(() => {
+				refocusTextareaRef.current();
+			});
+	}, [dialog, termHeight, props.subagents]);
 	const propsOnToggleConfigItem = props.onToggleConfigItem;
 	const onToggleConfigItem = useMemo<TuiProps["onToggleConfigItem"]>(() => {
 		if (!propsOnToggleConfigItem) {
@@ -814,6 +829,7 @@ function App(props: TuiProps) {
 			openModelSelector: openTargetModelSelector,
 			openSkills,
 			openThemePicker,
+			openSubagents,
 			refocusTextarea: () => refocusTextareaRef.current(),
 			setAppView,
 			onClearConversation: clearConversation,
@@ -1066,6 +1082,7 @@ function App(props: TuiProps) {
 		onRestoreCheckpoint: openCheckpointRestore,
 		onOpenCommandPalette: openCommandPalette,
 		onCommandPaletteShortcut: runCommandPaletteShortcut,
+		onToggleSubagents: openSubagents,
 	});
 
 	const acOptions = autocomplete.getFilteredOptions();

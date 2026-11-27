@@ -6,6 +6,7 @@ export type CommandPaletteAction =
 	| "account"
 	| "mcp"
 	| "plugins"
+	| "agents"
 	| "compact"
 	| "skills"
 	| "fork"
@@ -78,6 +79,13 @@ const ACTION_ITEMS: Array<{
 		shortcut: "Opt+G",
 		description: "Open plugin settings",
 		keywords: ["plugins", "extensions", "settings"],
+	},
+	{
+		action: "agents",
+		label: "View Subagents",
+		shortcut: "Ctrl+T",
+		description: "Inspect delegated subagents and their context",
+		keywords: ["agents", "subagents", "delegation", "workers", "memory"],
 	},
 	{
 		action: "account",

@@ -16,6 +16,7 @@ import type {
 	PendingPromptSnapshot,
 	PendingPromptSubmittedEvent,
 } from "../runtime/session-events";
+import type { SubAgentSnapshot } from "../runtime/subagents/subagent-registry";
 import type { HistoryExportFormat } from "../session/history-export";
 import type { RepoStatus } from "../utils/repo-status";
 import type { CliCompactionMode, Config } from "../utils/types";
@@ -146,6 +147,52 @@ export type CloudSessionsClient = Pick<
 export type AppView = "onboarding" | "home" | "chat";
 export type TuiStartupTarget = "chat" | "config" | "history";
 
+// --- Subagents view ----------------------------------------------------
+
+export type SubAgentDetailTab = "conversation" | "context" | "memory";
+
+export interface SubAgentsApi {
+	list: () => Promise<
+		Array<{
+			subAgentId: string;
+			conversationId: string;
+			parentAgentId: string;
+			role: "context" | "worker";
+			task: string;
+			running: boolean;
+		}>
+	>;
+	getSnapshots: () => SubAgentSnapshot[];
+	getActiveContext: (subAgentId: string) =>
+		| {
+				agentId: string;
+				capturedAt: number;
+				systemPrompt?: string;
+				messages: Array<{
+					role: string;
+					preview: string;
+					contentChars: number;
+				}>;
+				messagesTruncated: boolean;
+				totalMessages: number;
+				toolNames: string[];
+		  }
+		| undefined;
+	subscribe: (listener: () => void) => () => void;
+	readConversation: (subAgentId: string) => Promise<MessageWithMetadata[]>;
+	readMemory: (subAgentId: string) => Promise<
+		| {
+				topicIndex: string;
+				activeContext: string;
+				packageRefs: string[];
+				packageJson?: string;
+		  }
+		| undefined
+	>;
+	send: (subAgentId: string, text: string) => Promise<{ delivered: boolean }>;
+	abort: (subAgentId: string) => Promise<{ aborted: boolean }>;
+}
+
 export type RuntimeToolInteraction =
 	| {
 			id: number;
@@ -261,6 +308,8 @@ export interface TuiProps {
 		handler: ((question: string, options: string[]) => Promise<string>) | null,
 	) => void;
 	setModeChangeNotifier: (handler: ((mode: AgentMode) => void) | null) => void;
+	/** Subagent observability & control (live snapshots + service calls). */
+	subagents: SubAgentsApi;
 	/** Omitted when cloud sessions are unavailable. */
 	cloudSessions?: CloudSessionsClient;
 }

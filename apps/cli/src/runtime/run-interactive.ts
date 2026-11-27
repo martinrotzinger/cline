@@ -564,6 +564,19 @@ export async function runInteractive(
 		loadConfigData: configDataLoader.loadConfigData,
 		onToggleConfigItem,
 		onDeleteConfigItem,
+		subagents: {
+			list: () => sessionRuntime.listSubAgents(),
+			getSnapshots: () => sessionRuntime.getSubAgentSnapshots(),
+			getActiveContext: (subAgentId) =>
+				sessionRuntime.getSubAgentActiveContext(subAgentId),
+			subscribe: sessionRuntime.subscribeSubAgentSnapshots,
+			readConversation: (subAgentId) =>
+				sessionRuntime.readSubAgentConversation(subAgentId),
+			readMemory: (subAgentId) => sessionRuntime.readSubAgentMemory(subAgentId),
+			send: (subAgentId, text) =>
+				sessionRuntime.sendToSubAgent(subAgentId, text),
+			abort: (subAgentId) => sessionRuntime.abortSubAgent(subAgentId),
+		},
 		subscribeToEvents: ({
 			onAgentEvent: onAgent,
 			onTeamEvent: onTeam,

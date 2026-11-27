@@ -24,6 +24,7 @@ export function useLocalCommandActions(input: {
 	openModelSelector: () => void;
 	openSkills: (invocation?: LocalSlashCommandInvocation) => void;
 	openThemePicker: () => void;
+	openSubagents: () => void;
 	refocusTextarea: () => void;
 	setAppView: (view: AppView) => void;
 	onClearConversation: () => Promise<void>;
@@ -47,6 +48,7 @@ export function useLocalCommandActions(input: {
 		openModelSelector,
 		openSkills,
 		openThemePicker,
+		openSubagents,
 		refocusTextarea,
 		setAppView,
 		onClearConversation,
@@ -236,6 +238,7 @@ export function useLocalCommandActions(input: {
 				clearConversation: onClearConversation,
 				openHelp,
 				openHistory,
+				openSubagents,
 				exitCline: onExit,
 			});
 		},
@@ -250,6 +253,7 @@ export function useLocalCommandActions(input: {
 			openHistory,
 			openModelSelector,
 			openSkills,
+			openSubagents,
 			openThemePicker,
 			runCompact,
 			runFork,
