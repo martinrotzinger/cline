@@ -1,6 +1,54 @@
-import type { AgentEvent } from "@cline/core";
+import type { AgentEvent, SessionRecord } from "@cline/core";
+import type { MessageWithMetadata } from "@cline/shared";
 import { describe, expect, it } from "vitest";
 import { createSubAgentRegistry, isSubAgentEvent } from "./subagent-registry";
+import {
+	buildRestoredSubAgentSnapshots,
+	restoreSubAgentSnapshotFromRow,
+	transcriptToRestoredEntries,
+} from "./subagent-restore";
+
+function childRow(overrides: Partial<SessionRecord> = {}): SessionRecord {
+	return {
+		sessionId: "root-01_sub-hist-1",
+		source: "cli",
+		status: "completed",
+		startedAt: "2026-11-27T09:00:00.000Z",
+		endedAt: "2026-11-27T09:01:00.000Z",
+		exitCode: 0,
+		interactive: false,
+		provider: "openai-compatible",
+		model: "general",
+		cwd: "/tmp/project",
+		workspaceRoot: "/tmp/project",
+		enableTools: true,
+		enableSpawn: true,
+		enableTeams: false,
+		parentSessionId: "root-01",
+		parentAgentId: "parent-1",
+		agentId: "sub-hist-1",
+		conversationId: "conv-1",
+		isSubagent: true,
+		prompt: "Summarize the module",
+		metadata: {},
+		updatedAt: "2026-11-27T09:01:00.000Z",
+		...overrides,
+	} as unknown as SessionRecord;
+}
+
+function msg(
+	role: "user" | "assistant",
+	content: unknown,
+	extra: Record<string, unknown> = {},
+): MessageWithMetadata {
+	return {
+		id: `m-${Math.random().toString(36).slice(2)}`,
+		role,
+		content,
+		ts: 1_764_000_000_000,
+		...extra,
+	} as unknown as MessageWithMetadata;
+}
 
 // The SDK stamps every event with agentId / parentAgentId (emitLegacyEvent).
 // Events are flat: payload kind lives in `contentType`, fields at top level.
@@ -293,5 +341,215 @@ describe("createSubAgentRegistry", () => {
 		const ids = registry.getSnapshots().map((snapshot) => snapshot.subAgentId);
 		expect(ids).toContain("sub-a");
 		expect(ids).toContain("sub-b");
+	});
+});
+
+describe("restoreSnapshots (M3.3 resume)", () => {
+	it("inserts restored snapshots, coercing running → interrupted and omitting absent usage", () => {
+		const registry = createSubAgentRegistry();
+		registry.restoreSnapshots([
+			{
+				subAgentId: "sub-hist-1",
+				parentAgentId: "parent-1",
+				// stale running status from before the previous process exited
+				status: "running",
+				role: "worker",
+				task: "Refactor the parser",
+				iterations: 3,
+				entries: [],
+			},
+			{
+				subAgentId: "sub-hist-2",
+				status: "completed",
+				iterations: 2,
+				usage: { inputTokens: 100, outputTokens: 50, cost: 0.01 },
+				entries: [],
+			},
+		]);
+		const first = registry.getSnapshot("sub-hist-1");
+		expect(first?.status).toBe("interrupted");
+		expect(first?.restored).toBe(true);
+		expect(first?.role).toBe("worker");
+		expect(first?.task).toBe("Refactor the parser");
+		expect(first?.usage).toBeUndefined();
+		const second = registry.getSnapshot("sub-hist-2");
+		expect(second?.status).toBe("completed");
+		expect(second?.usage).toEqual({
+			inputTokens: 100,
+			outputTokens: 50,
+			cost: 0.01,
+		});
+	});
+
+	it("never lets live snapshots be overwritten by restored ones", () => {
+		const registry = createSubAgentRegistry();
+		registry.handleAgentEvent(
+			subAgentEvent({
+				agentId: "sub-1",
+				type: "iteration_start",
+				iteration: 1,
+			}),
+		);
+		registry.restoreSnapshots([
+			{ subAgentId: "sub-1", status: "failed", entries: [] },
+		]);
+		const snapshot = registry.getSnapshot("sub-1");
+		expect(snapshot?.restored).toBeUndefined();
+		expect(snapshot?.status).toBe("running");
+		expect(registry.getSnapshots()).toHaveLength(1);
+	});
+
+	it("keeps restored snapshots flagged when a usage event arrives late", () => {
+		const registry = createSubAgentRegistry();
+		registry.restoreSnapshots([
+			{ subAgentId: "sub-hist-1", status: "completed", entries: [] },
+		]);
+		registry.handleAgentEvent(
+			subAgentEvent({
+				agentId: "sub-hist-1",
+				type: "usage",
+				inputTokens: 10,
+				outputTokens: 5,
+			}),
+		);
+		const snapshot = registry.getSnapshot("sub-hist-1");
+		// Late events accumulate usage (defensively) but the snapshot stays
+		// flagged and does not resurrect as running.
+		expect(snapshot?.restored).toBe(true);
+		expect(snapshot?.usage?.inputTokens).toBe(10);
+	});
+});
+
+// --- Restore from persisted child-session rows (M3.3) ----------------------
+
+describe("subagent restore from persisted rows (M3.3)", () => {
+	it("maps a completed worker row with usage into a snapshot", async () => {
+		const row = childRow({
+			metadata: {
+				subagentRole: "worker",
+				subagentUsage: {
+					inputTokens: 1200,
+					outputTokens: 340,
+					totalCost: 0.02,
+				},
+				subagentIterations: 4,
+			},
+		});
+		const snap = await restoreSubAgentSnapshotFromRow({
+			row,
+			readTranscript: async () => [],
+		});
+		expect(snap?.subAgentId).toBe("sub-hist-1");
+		expect(snap?.parentAgentId).toBe("parent-1");
+		expect(snap?.status).toBe("completed");
+		expect(snap?.role).toBe("worker");
+		expect(snap?.task).toBe("Summarize the module");
+		expect(snap?.iterations).toBe(4);
+		expect(snap?.usage).toEqual({
+			inputTokens: 1200,
+			outputTokens: 340,
+			cost: 0.02,
+		});
+		expect(snap?.firstSeenAt).toBe(Date.parse("2026-11-27T09:00:00.000Z"));
+		expect(snap?.lastActivityAt).toBe(Date.parse("2026-11-27T09:01:00.000Z"));
+	});
+
+	it("leaves usage undefined for the zeroed error-path shape", async () => {
+		const row = childRow({
+			status: "failed",
+			metadata: {
+				subagentRole: "worker",
+				subagentUsage: { inputTokens: 0, outputTokens: 0 },
+			},
+		});
+		const snap = await restoreSubAgentSnapshotFromRow({
+			row,
+			readTranscript: async () => [],
+		});
+		expect(snap?.status).toBe("failed");
+		expect(snap?.usage).toBeUndefined();
+	});
+
+	it("coerces stale running rows to interrupted via undefined status", async () => {
+		const snap = await restoreSubAgentSnapshotFromRow({
+			row: childRow({ status: "running" }),
+			readTranscript: async () => [],
+		});
+		expect(snap?.status).toBeUndefined();
+	});
+
+	it("rebuilds transcript entries from persisted messages", async () => {
+		const messages = [
+			msg("user", "Summarize the module"),
+			msg("assistant", [
+				{ type: "thinking", thinking: "Reading files first." },
+				{
+					type: "tool_use",
+					id: "call-1",
+					name: "read_files",
+					input: { paths: ["src/a.ts"] },
+				},
+			]),
+			msg("user", [
+				{
+					type: "tool_result",
+					tool_use_id: "call-1",
+					name: "read_files",
+					content: "export const a = 1;",
+				},
+			]),
+			msg("assistant", [{ type: "text", text: "The module exports a." }]),
+		];
+		const snap = await restoreSubAgentSnapshotFromRow({
+			row: childRow(),
+			readTranscript: async () => messages,
+		});
+		// user messages are not transcript entries
+		expect(snap?.entries).toHaveLength(3);
+		expect(snap?.entries[0]).toMatchObject({
+			kind: "reasoning",
+			text: "Reading files first.",
+		});
+		expect(snap?.entries[1]).toMatchObject({
+			kind: "tool",
+			toolName: "read_files",
+		});
+		expect(snap?.entries[1]?.text).toContain("read_files");
+		expect(snap?.entries[1]?.toolCallId).toBe("call-1");
+		expect(snap?.entries[2]).toMatchObject({
+			kind: "text",
+			text: "The module exports a.",
+		});
+		expect(snap?.lastText).toBe("The module exports a.");
+	});
+
+	it("attaches persisted tool results carried inline after the tool_use", async () => {
+		const messages = [
+			msg("assistant", [
+				{ type: "tool_use", id: "call-1", name: "bash", input: { cmd: "ls" } },
+				{
+					type: "tool_result",
+					tool_use_id: "call-1",
+					name: "bash",
+					content: "a.ts\nb.ts",
+					is_error: false,
+				},
+			]),
+		];
+		const entries = transcriptToRestoredEntries(messages);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]?.toolResult).toBe("a.ts\nb.ts");
+		expect(entries[0]?.toolError).toBe(false);
+	});
+
+	it("skips rows without an agentId and isolates per-row failures", async () => {
+		const snaps = await buildRestoredSubAgentSnapshots({
+			rows: [childRow({ agentId: undefined }), childRow({ agentId: "sub-ok" })],
+			readTranscript: async (sessionId) => {
+				if (sessionId.includes("sub-ok")) return [];
+				throw new Error("broken transcript");
+			},
+		});
+		expect(snaps.map((snap) => snap.subAgentId)).toEqual(["sub-ok"]);
 	});
 });
