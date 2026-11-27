@@ -343,9 +343,11 @@ const TAB_HINT =
 export function SubagentsContent(props: {
 	api: SubAgentsApi;
 	onDismiss: () => void;
+	/** Live dialog id from the dialog context; keys are gated on topmost id. */
+	dialogId: import("@opentui-ui/dialog").DialogId;
 }) {
 	const palette = useDialogPalette() as unknown as Palette;
-	const { width } = useTerminalDimensions();
+	const { height: termHeight } = useTerminalDimensions();
 	const [snapshotsVersion, setSnapshotsVersion] = useState(0);
 	const [liveInfos, setLiveInfos] = useState<
 		Awaited<ReturnType<SubAgentsApi["list"]>>
@@ -407,6 +409,10 @@ export function SubagentsContent(props: {
 		setPersistedLines(undefined);
 		setActiveContext(undefined);
 		setMemory(undefined);
+		// Reset the detail scrollbox: switching tabs swaps shorter content in
+		// while the old scroll offset may sit past the new content's end,
+		// which renders as a blank viewport.
+		detailScrollRef.current?.scrollTo(0);
 		if (!selectedId) return;
 		if (tab === "conversation") {
 			void props.api.readConversation(selectedId).then((messages) => {
@@ -567,7 +573,7 @@ export function SubagentsContent(props: {
 		}
 	};
 
-	useDialogKeyboard((key) => handlerRef.current(key), "subagents");
+	useDialogKeyboard((key) => handlerRef.current(key), props.dialogId);
 
 	const listWindow = useMemo(() => {
 		if (rows.length <= MAX_LIST_ROWS) {
@@ -583,7 +589,17 @@ export function SubagentsContent(props: {
 	const runningCount = rows.filter(
 		(row) => (row.snapshot?.status ?? "running") === "running",
 	).length;
-	const titleMaxLen = Math.max(16, Math.floor(width * 0.4) - 12);
+	// The modal content box is narrower than the terminal, so the list width
+	// must not be derived from terminal width — a 200-col terminal yielded an
+	// 80-col list that consumed the whole modal and squeezed the detail pane
+	// to zero columns. Fixed list width keeps the detail pane visible.
+	const listWidth = 34;
+	const titleMaxLen = listWidth - 12;
+	// Fixed-height detail viewport: a scrollbox with flexGrow inside this
+	// content-sized modal resolves to zero height and clips all content, so
+	// the detail tabs (conversation/context/memory) rendered blank. Cap it
+	// against the terminal so the modal never overflows.
+	const detailHeight = Math.max(6, Math.min(14, termHeight - 12));
 	const activeTabLabel =
 		DETAIL_TABS.find((entry) => entry.id === tab)?.label ?? tab;
 
@@ -606,11 +622,7 @@ export function SubagentsContent(props: {
 				</box>
 			) : (
 				<box flexDirection="row" marginTop={1} flexGrow={1}>
-					<box
-						flexDirection="column"
-						width={Math.max(28, Math.floor(width * 0.4))}
-						flexShrink={0}
-					>
+					<box flexDirection="column" width={listWidth} flexShrink={0}>
 						{listWindow.items.map((row, i) => {
 							const absIdx = listWindow.startIndex + i;
 							const isSel = absIdx === safeSelected;
@@ -659,6 +671,7 @@ export function SubagentsContent(props: {
 						activeContext={activeContext}
 						memory={memory}
 						scrollRef={detailScrollRef}
+						height={detailHeight}
 					/>
 				</box>
 			)}
@@ -694,6 +707,7 @@ function DetailPane(props: {
 	activeContext: ActiveContextSnapshot | undefined;
 	memory: MemoryView | undefined;
 	scrollRef: MutableRefObject<ScrollBoxRenderable | null>;
+	height: number;
 }) {
 	return (
 		<box flexDirection="column" flexGrow={1} paddingLeft={1} overflow="hidden">
@@ -712,7 +726,7 @@ function DetailPane(props: {
 			</box>
 			<scrollbox
 				ref={props.scrollRef as unknown as Ref<never>}
-				flexGrow={1}
+				height={props.height}
 				stickyScroll
 				stickyStart="bottom"
 			>
@@ -761,6 +775,11 @@ function ComposeBar(props: {
 							(node as { focus: () => void } | null) ?? null;
 					}}
 					initialValue=""
+					keyBindings={[
+						{ name: "return", action: "submit" },
+						{ name: "return", shift: true, action: "newline" },
+						{ name: "return", ctrl: true, action: "newline" },
+					]}
 					onContentChange={() => {
 						queueMicrotask(() => {
 							const ta = props.inputRef.current as {
@@ -779,6 +798,6 @@ function ComposeBar(props: {
 export function SubagentsDialogContent(
 	props: ChoiceContext<void> & { api: SubAgentsApi },
 ) {
-	const { dismiss, api } = props;
-	return <SubagentsContent api={api} onDismiss={dismiss} />;
+	const { dismiss, dialogId, api } = props;
+	return <SubagentsContent api={api} onDismiss={dismiss} dialogId={dialogId} />;
 }

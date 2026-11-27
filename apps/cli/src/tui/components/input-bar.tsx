@@ -5,6 +5,7 @@ import {
 	stripAnsiSequences,
 	type TextareaRenderable,
 } from "@opentui/core";
+import { useDialogState } from "@opentui-ui/dialog/react";
 import { useCallback, useRef } from "react";
 import {
 	readClipboardImageDataUrl,
@@ -73,6 +74,14 @@ export function InputBar(props: InputBarProps) {
 	} = props;
 	const localRef = useRef<TextareaHandle | null>(null);
 	const inputRef = props.textareaRef ?? localRef;
+
+	// While any dialog is open the textarea must release keyboard focus:
+	// with `focused` forced on, every re-render (spinner, status line,
+	// streaming) re-grabs focus and the textarea silently swallows
+	// printable/arrow keys before they reach the open dialog's
+	// useDialogKeyboard handlers. The dialog library restores focus here
+	// when the last dialog closes.
+	const isDialogOpen = useDialogState((s) => s.isOpen);
 
 	const onSubmitRef = useRef(onSubmit);
 	onSubmitRef.current = onSubmit;
@@ -228,7 +237,7 @@ export function InputBar(props: InputBarProps) {
 					placeholderColor={inputPlaceholder}
 					textColor={inputForeground}
 					focusedTextColor={inputForeground}
-					focused
+					focused={!isDialogOpen}
 					flexGrow={1}
 					cursorColor={accent}
 					minHeight={1}
