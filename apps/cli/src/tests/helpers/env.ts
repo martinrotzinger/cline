@@ -68,7 +68,22 @@ export function clineEnv(
 	// cli/src/index.ts guards `initVcr` behind `process.env.VITEST !== "true"`,
 	// so if the parent vitest process's VITEST=true leaks into the child, VCR
 	// recording/playback is silently skipped.
-	const { CI: _ci, VITEST: _vitest, ...cleanEnv } = process.env;
+	//
+	// Also remove the process-personality sentinels (hub daemon, supervised
+	// connector). The CLI chooses its personality from these BEFORE argument
+	// parsing, and everything a hub-hosted session spawns inherits the hub's
+	// environment. Running the test suite from inside such a session (e.g. an
+	// agent driving the tests) would otherwise make every spawned CLI silently
+	// boot as a hub daemon instead of running the test scenario - observed as
+	// tui-test capturing a completely empty terminal.
+	const {
+		CI: _ci,
+		VITEST: _vitest,
+		CLINE_RUN_AS_HUB_DAEMON: _hubDaemon,
+		CLINE_CONNECTOR_SUPERVISED: _supervisedConnector,
+		CLINE_CONNECTOR_STARTING_INSTANCE: _startingConnector,
+		...cleanEnv
+	} = process.env;
 	if (!isAuthenticated) {
 		delete cleanEnv.CLINE_API_KEY;
 	}
