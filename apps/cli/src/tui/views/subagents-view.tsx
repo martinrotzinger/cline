@@ -87,6 +87,8 @@ function statusLabel(status: SubAgentSnapshot["status"]): string {
 			return "failed";
 		case "cancelled":
 			return "cancelled";
+		case "interrupted":
+			return "interrupted";
 	}
 }
 
@@ -96,6 +98,7 @@ function statusColor(
 ): string | undefined {
 	switch (status) {
 		case "running":
+		case "interrupted":
 			return palette.warning;
 		case "completed":
 			return palette.success;
@@ -233,7 +236,11 @@ function ConversationTab(props: {
 		<box flexDirection="column" gap={1}>
 			{hasLive && props.snapshot && (
 				<>
-					<text fg="gray">─ live transcript ─</text>
+					<text fg="gray">
+						{props.snapshot.restored
+							? "─ restored transcript (from persisted session) ─"
+							: "─ live transcript ─"}
+					</text>
 					<SubAgentTranscript snapshot={props.snapshot} />
 				</>
 			)}
@@ -699,6 +706,38 @@ export function SubagentsContent(props: {
 	);
 }
 
+function formatUsage(usage: SubAgentSnapshot["usage"]): string {
+	if (!usage) return "unavailable";
+	const parts = [
+		`in ${usage.inputTokens.toLocaleString()}`,
+		`out ${usage.outputTokens.toLocaleString()}`,
+	];
+	if (usage.cost > 0) {
+		parts.push(`$${usage.cost.toFixed(4)}`);
+	}
+	return parts.join(" / ");
+}
+
+/** Status/role/iterations/usage summary shown above the detail tabs. */
+function SubAgentSummary(props: {
+	snapshot: SubAgentSnapshot | undefined;
+	palette: Palette;
+}) {
+	const snapshot = props.snapshot;
+	if (!snapshot) return null;
+	const role = snapshot.role ? `${snapshot.role} · ` : "";
+	const restored = snapshot.restored ? "restored · " : "";
+	const status = statusLabel(snapshot.status);
+	return (
+		<text fg="gray">
+			{role}
+			{restored}
+			{status} · {snapshot.iterations} iterations · usage:{" "}
+			{formatUsage(snapshot.usage)}
+		</text>
+	);
+}
+
 function DetailPane(props: {
 	palette: Palette;
 	tab: SubAgentDetailTab;
@@ -711,6 +750,7 @@ function DetailPane(props: {
 }) {
 	return (
 		<box flexDirection="column" flexGrow={1} paddingLeft={1} overflow="hidden">
+			<SubAgentSummary snapshot={props.snapshot} palette={props.palette} />
 			<box flexDirection="row" gap={1}>
 				{DETAIL_TABS.map((entry) => {
 					const isActive = entry.id === props.tab;
