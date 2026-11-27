@@ -83,10 +83,24 @@ function doneEventCompletenessScore(event: AgentDoneEvent): number {
 	return score;
 }
 
+export interface SubscribeToAgentEventsOptions
+	extends RuntimeHostSubscribeOptions {
+	/**
+	 * Receives agent events emitted by team teammates (teamRole "teammate").
+	 *
+	 * These are dropped from the main agent-event stream because they would
+	 * interleave with lead output on shared stdout in headless mode; consumers
+	 * that observe subagents (the interactive subagents view) use this channel
+	 * instead. Usage events still flow through the main stream so session cost
+	 * totals include delegated work.
+	 */
+	onTeammateEvent?: (event: AgentEvent) => void;
+}
+
 export function subscribeToAgentEvents(
 	sessionManager: SessionManagerSubscriber,
 	onAgentEvent: (event: AgentEvent) => void,
-	options?: RuntimeHostSubscribeOptions,
+	options?: SubscribeToAgentEventsOptions,
 ): () => void {
 	let hasSeenStructuredAgentEvent = false;
 	let lastDoneEvent: AgentDoneEvent | undefined;
@@ -116,14 +130,21 @@ export function subscribeToAgentEvents(
 			const payload = typedEvent.payload as
 				| { event?: AgentEvent; teamRole?: string }
 				| undefined;
-			// Skip teammate output because it would interleave with lead output on
-			// shared stdout, but keep usage events so session totals update live.
-			if (
-				payload?.event &&
-				(payload.teamRole !== "teammate" || payload.event.type === "usage")
-			) {
-				emitAgentEvent(payload.event);
+			if (!payload?.event) {
+				return;
 			}
+			if (payload.teamRole === "teammate") {
+				// Keep usage events on the main stream so session totals update
+				// live, and route the rest to the teammate observer so delegated
+				// agents stay observable without interleaving lead output.
+				if (payload.event.type === "usage") {
+					emitAgentEvent(payload.event);
+				} else {
+					options?.onTeammateEvent?.(payload.event);
+				}
+				return;
+			}
+			emitAgentEvent(payload.event);
 			return;
 		}
 

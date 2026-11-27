@@ -167,8 +167,18 @@ export function createInteractiveSessionRuntime(input: {
 	const clearSubAgentState = (): void => {
 		subAgentRegistry.clear();
 		activeContext.clear();
+		teammateAgentIdByRuntimeId.clear();
 		notifySubAgentListeners();
 	};
+
+	/**
+	 * Team teammates run under generated runtime agent ids (`agent_<uuid>`),
+	 * while team events and direct-message routing use the team agent id
+	 * (e.g. "punster-pete"). Keep the mapping from `teammate_spawned` so
+	 * teammate agent events fold into the snapshot the UI and the subagents
+	 * service address by team id.
+	 */
+	const teammateAgentIdByRuntimeId = new Map<string, string>();
 
 	const getSubAgentService = () => {
 		const manager = sessionManager;
@@ -254,15 +264,36 @@ export function createInteractiveSessionRuntime(input: {
 				await manager.ingestHookEvent(payload);
 			},
 		});
-		unsubscribeAgent = subscribeToAgentEvents(manager, (event) => {
-			// Feed the subagent registry BEFORE the UI sees the event so snapshots
-			// are fresh when listeners run.
-			subAgentRegistry.handleAgentEvent(event);
-			if (event.type !== "notice") {
-				notifySubAgentListeners();
-			}
-			input.onAgentEvent(event);
-		});
+		unsubscribeAgent = subscribeToAgentEvents(
+			manager,
+			(event) => {
+				// Feed the subagent registry BEFORE the UI sees the event so snapshots
+				// are fresh when listeners run.
+				subAgentRegistry.handleAgentEvent(event);
+				if (event.type !== "notice") {
+					notifySubAgentListeners();
+				}
+				input.onAgentEvent(event);
+			},
+			{
+				// Teammates are top-level delegated agents (teamRole "teammate");
+				// their events never reach the main stream, so observe them here.
+				// Their events carry the generated runtime agent id — rewrite it
+				// to the team agent id so snapshots match the observable surface.
+				onTeammateEvent: (event) => {
+					const runtimeId = (event as { agentId?: string }).agentId;
+					const teamAgentId = runtimeId
+						? teammateAgentIdByRuntimeId.get(runtimeId)
+						: undefined;
+					subAgentRegistry.handleTeammateEvent(
+						teamAgentId && teamAgentId !== runtimeId
+							? ({ ...event, agentId: teamAgentId } as typeof event)
+							: event,
+					);
+					notifySubAgentListeners();
+				},
+			},
+		);
 		unsubscribePendingPrompts = subscribeToPendingPromptEvents(manager, {
 			onPendingPrompts: input.onPendingPrompts,
 			onPendingPromptSubmitted: input.onPendingPromptSubmitted,
@@ -306,7 +337,29 @@ export function createInteractiveSessionRuntime(input: {
 			config: input.config,
 			chatCommandState: input.chatCommandState,
 			runtimeHooks: { hooks },
-			onTeamEvent: input.onTeamEvent,
+			onTeamEvent: (event) => {
+				// Enrich teammate snapshots with the delegated task and role so the
+				// subagents view can label them without guessing from transcripts.
+				if (event.type === "task_start") {
+					subAgentRegistry.applyLiveInfo([
+						{ subAgentId: event.agentId, task: event.message },
+					]);
+					notifySubAgentListeners();
+				} else if (event.type === "teammate_spawned") {
+					const runtimeAgentId = event.teammate.runtimeAgentId;
+					if (runtimeAgentId) {
+						teammateAgentIdByRuntimeId.set(runtimeAgentId, event.agentId);
+					}
+					subAgentRegistry.ensureSnapshot(event.agentId, {
+						role:
+							event.role === "context" || event.role === "worker"
+								? event.role
+								: undefined,
+					});
+					notifySubAgentListeners();
+				}
+				input.onTeamEvent(event);
+			},
 			resolveMistakeLimitDecision: input.resolveMistakeLimitDecision,
 		});
 	};
