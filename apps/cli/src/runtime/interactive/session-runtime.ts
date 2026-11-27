@@ -14,6 +14,8 @@ import {
 	readSessionCheckpointHistory,
 	type SessionCompactionState,
 	SessionSource,
+	type SubAgentInfo,
+	type SubAgentsMemorySnapshot,
 	type TeamEvent,
 	type ToolApprovalRequest,
 	type ToolApprovalResult,
@@ -40,6 +42,13 @@ import {
 	subscribeToAgentEvents,
 	subscribeToPendingPromptEvents,
 } from "../session-events";
+import { createActiveContextCapture } from "../subagents/active-context-capture";
+import {
+	createSubAgentRegistry,
+	type SubAgentLiveInfo,
+	type SubAgentRegistry,
+	type SubAgentSnapshot,
+} from "../subagents/subagent-registry";
 import { compactInteractiveMessages } from "./compaction";
 import {
 	createInteractiveExitSummary,
@@ -131,6 +140,50 @@ export function createInteractiveSessionRuntime(input: {
 	let sessionStartGeneration = 0;
 	let manualCompactionAbortController: AbortController | undefined;
 
+	// --- Subagent observability & control ---------------------------------
+	// Registry folds the live AgentEvent stream (events stamped with
+	// parentAgentId) into per-subagent snapshots; the capture hook records the
+	// exact model context (Active Context) per agent via the beforeModel hook.
+	const subAgentRegistry: SubAgentRegistry = createSubAgentRegistry();
+	const activeContext = createActiveContextCapture();
+	const subAgentListeners = new Set<() => void>();
+	let notifySubAgentsScheduled = false;
+	const notifySubAgentListeners = (): void => {
+		if (notifySubAgentsScheduled) return;
+		notifySubAgentsScheduled = true;
+		// Coalesce bursts of streaming events into one UI refresh per tick.
+		queueMicrotask(() => {
+			notifySubAgentsScheduled = false;
+			for (const listener of subAgentListeners) {
+				try {
+					listener();
+				} catch {
+					// Listener errors must never break the event pipeline.
+				}
+			}
+		});
+	};
+
+	const clearSubAgentState = (): void => {
+		subAgentRegistry.clear();
+		activeContext.clear();
+		notifySubAgentListeners();
+	};
+
+	const getSubAgentService = () => {
+		const manager = sessionManager;
+		const sessionId = activeSessionId;
+		if (!manager || !sessionId) {
+			throw new Error("No active session.");
+		}
+		// `subAgents` only exists on the local runtime host; on the hub backend
+		// this throws and callers degrade gracefully.
+		return {
+			sessionId,
+			service: manager.subAgents,
+		};
+	};
+
 	let pendingResumeSessionId = input.resumeSessionId?.trim() || undefined;
 
 	const clearActiveSession = (): void => {
@@ -144,6 +197,9 @@ export function createInteractiveSessionRuntime(input: {
 			manifest: started.manifest,
 		});
 		activeSessionId = started.sessionId;
+		// Subagent transcripts / Active Context snapshots are per-session
+		// observations; a new (or restarted) session starts with a clean slate.
+		clearSubAgentState();
 		input.onActiveSessionChange?.();
 		for (const message of formatPluginIssueWarnings(started.pluginIssues)) {
 			input.onAgentEvent({
@@ -198,7 +254,15 @@ export function createInteractiveSessionRuntime(input: {
 				await manager.ingestHookEvent(payload);
 			},
 		});
-		unsubscribeAgent = subscribeToAgentEvents(manager, input.onAgentEvent);
+		unsubscribeAgent = subscribeToAgentEvents(manager, (event) => {
+			// Feed the subagent registry BEFORE the UI sees the event so snapshots
+			// are fresh when listeners run.
+			subAgentRegistry.handleAgentEvent(event);
+			if (event.type !== "notice") {
+				notifySubAgentListeners();
+			}
+			input.onAgentEvent(event);
+		});
 		unsubscribePendingPrompts = subscribeToPendingPromptEvents(manager, {
 			onPendingPrompts: input.onPendingPrompts,
 			onPendingPromptSubmitted: input.onPendingPromptSubmitted,
@@ -224,8 +288,18 @@ export function createInteractiveSessionRuntime(input: {
 		if (!runtimeHooks) {
 			throw new Error("interactive runtime hooks are unavailable");
 		}
+		// The Active Context capture must be installed for yolo mode too (no
+		// runtime hooks there), so it is merged unconditionally. The approval
+		// policy hook keeps ownership of beforeTool.
 		const hooks = withInteractiveApprovalPolicyHook(
-			runtimeHooks.hooks,
+			{
+				...runtimeHooks.hooks,
+				beforeModel: (ctx) => {
+					const result = runtimeHooks?.hooks?.beforeModel?.(ctx);
+					activeContext.hooks.beforeModel?.(ctx);
+					return result;
+				},
+			},
 			input.resolveToolPolicy,
 		);
 		return buildInteractiveSessionConfig({
@@ -927,6 +1001,97 @@ export function createInteractiveSessionRuntime(input: {
 		return await cleanupPromise;
 	};
 
+	// --- Subagent API (used by the TUI subagents view) ---------------------
+	// Every call degrades gracefully when the sub-agent control service is
+	// unavailable (e.g. hub backend) or the session went away mid-call.
+
+	const listSubAgents = async (): Promise<SubAgentInfo[]> => {
+		try {
+			const { sessionId, service } = getSubAgentService();
+			const infos = await service.list({ sessionId });
+			subAgentRegistry.applyLiveInfo(
+				infos.map((info) => ({
+					subAgentId: info.subAgentId,
+					role: info.role,
+					task: info.task,
+				})) satisfies SubAgentLiveInfo[],
+			);
+			notifySubAgentListeners();
+			return infos;
+		} catch {
+			return [];
+		}
+	};
+
+	const getSubAgentSnapshots = (): SubAgentSnapshot[] =>
+		subAgentRegistry.getSnapshots();
+
+	/** Last model context the given agent saw (Active Context inspection). */
+	const getSubAgentActiveContext = (subAgentId: string) =>
+		activeContext.get(subAgentId);
+
+	const subscribeSubAgentSnapshots = (listener: () => void): (() => void) => {
+		subAgentListeners.add(listener);
+		return () => {
+			subAgentListeners.delete(listener);
+		};
+	};
+
+	const readSubAgentConversation = async (
+		subAgentId: string,
+	): Promise<MessageWithMetadata[]> => {
+		try {
+			const { sessionId, service } = getSubAgentService();
+			return (await service.readConversation({ sessionId, subAgentId })) ?? [];
+		} catch {
+			return [];
+		}
+	};
+
+	const readSubAgentMemory = async (
+		subAgentId: string,
+	): Promise<SubAgentsMemorySnapshot | undefined> => {
+		try {
+			const { sessionId, service } = getSubAgentService();
+			return await service.readMemory({ sessionId, subAgentId });
+		} catch {
+			return undefined;
+		}
+	};
+
+	const sendToSubAgent = async (
+		subAgentId: string,
+		text: string,
+	): Promise<{ delivered: boolean }> => {
+		try {
+			const { sessionId, service } = getSubAgentService();
+			const result = await service.send({ sessionId, subAgentId, text });
+			// Show the direct message in the subagent transcript regardless of
+			// delivery (a drop is information the user needs to see).
+			subAgentRegistry.recordUserMessage(subAgentId, text);
+			notifySubAgentListeners();
+			return { delivered: result.delivered };
+		} catch {
+			return { delivered: false };
+		}
+	};
+
+	const abortSubAgent = async (
+		subAgentId: string,
+	): Promise<{ aborted: boolean }> => {
+		try {
+			const { sessionId, service } = getSubAgentService();
+			const result = await service.abort({
+				sessionId,
+				subAgentId,
+				reason: "cancelled from subagents view",
+			});
+			return { aborted: result.aborted };
+		} catch {
+			return { aborted: false };
+		}
+	};
+
 	return {
 		getPluginCommandsApi: async () =>
 			(await ensureSessionManager()).pluginCommands,
@@ -953,5 +1118,13 @@ export function createInteractiveSessionRuntime(input: {
 		cleanup,
 		getActiveSessionId: () => activeSessionId,
 		isShutdownRequested: () => shutdownRequested,
+		listSubAgents,
+		getSubAgentSnapshots,
+		getSubAgentActiveContext,
+		subscribeSubAgentSnapshots,
+		readSubAgentConversation,
+		readSubAgentMemory,
+		sendToSubAgent,
+		abortSubAgent,
 	};
 }
