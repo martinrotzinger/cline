@@ -228,9 +228,9 @@ export default function SubagentDetailView({ subAgentId, running, onCancelled }:
 					{tab === "llm-context" && (
 						<div className="max-h-72 overflow-y-auto text-xs space-y-1">
 							<div className="opacity-70 mb-1">
-								{messages.length} messages · {assistantTurns} assistant turns · ~{totalChars} chars. This is the
-								isolated context the subagent's next model request uses — the main task's conversation is never
-								part of it.
+								{messages.length} messages · {assistantTurns} assistant turns · ~{totalChars} chars. These are the
+								messages the subagent's next model request will include — its own conversation, never the main
+								task's. The system prompt and tool schemas are part of the real request but not shown here.
 							</div>
 							{lastAssistantIndex >= 0 && (
 								<div className="opacity-80">
