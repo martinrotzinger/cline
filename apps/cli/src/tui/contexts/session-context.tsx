@@ -47,7 +47,7 @@ interface SessionContextValue {
 	replaceEntries: (entries: ChatEntry[]) => void;
 }
 
-type UsageDelta = {
+export type UsageDelta = {
 	inputTokens?: number;
 	outputTokens?: number;
 	cost?: number;
@@ -67,6 +67,44 @@ export function nextUsageTokenDisplay(
 ): number {
 	const inputTokens = Math.max(0, usage.inputTokens ?? 0);
 	return inputTokens > 0 ? inputTokens : previousTotalTokens;
+}
+
+/**
+ * Fold a usage delta into the displayed context-occupancy reading.
+ *
+ * Delegated agents report their usage with `inputTokens` undefined (see
+ * usageDeltaFromAgentEvent in tui/hooks/agent-usage-attribution.ts), so the
+ * status bar keeps the main agent's last-known occupancy until the main
+ * agent's next own request reports.
+ */
+export function accumulateUsageTokens(
+	previousTotalTokens: number,
+	usage: UsageDelta,
+): number {
+	const nextTotalTokens = nextUsageTokenDisplay(0, usage);
+	if (nextTotalTokens <= 0) {
+		return previousTotalTokens;
+	}
+	return nextUsageTokenDisplay(previousTotalTokens, usage);
+}
+
+/**
+ * Fold a usage delta into the cumulative session cost. Every agent's cost
+ * contribution counts: delegated work is part of the session total.
+ */
+export function accumulateUsageCost(
+	previousTotalCost: number,
+	usage: UsageDelta,
+): number {
+	const costDelta = usage.cost;
+	if (
+		typeof costDelta !== "number" ||
+		!Number.isFinite(costDelta) ||
+		costDelta <= 0
+	) {
+		return previousTotalCost;
+	}
+	return previousTotalCost + costDelta;
 }
 
 /**
@@ -251,18 +289,8 @@ export function SessionProvider(props: {
 	}, []);
 
 	const addUsageDelta = useCallback((usage: UsageDelta) => {
-		const nextTotalTokens = nextUsageTokenDisplay(0, usage);
-		if (nextTotalTokens > 0) {
-			setLastTotalTokens((prev) => nextUsageTokenDisplay(prev, usage));
-		}
-		const costDelta = usage.cost;
-		if (
-			typeof costDelta === "number" &&
-			Number.isFinite(costDelta) &&
-			costDelta > 0
-		) {
-			setLastTotalCost((prev) => prev + costDelta);
-		}
+		setLastTotalTokens((prev) => accumulateUsageTokens(prev, usage));
+		setLastTotalCost((prev) => accumulateUsageCost(prev, usage));
 	}, []);
 
 	const replaceEntries = useCallback((nextEntries: ChatEntry[]) => {

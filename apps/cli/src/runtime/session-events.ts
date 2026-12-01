@@ -83,6 +83,30 @@ function doneEventCompletenessScore(event: AgentDoneEvent): number {
 	return score;
 }
 
+/**
+ * CLI-local role attribution for events whose delegated origin is only known
+ * at the `agent_event` payload level. The shared `AgentEvent` union carries
+ * `agentId`/`parentAgentId` (stamped by the runtime's emitLegacyEvent), but
+ * team teammates are top-level delegated agents WITHOUT a parentAgentId —
+ * their role exists only as `payload.teamRole` here. When a teammate usage
+ * event is forwarded onto the main stream for session cost accounting, the
+ * role is stamped onto the event so consumers can attribute it by metadata
+ * instead of guessing from token magnitudes.
+ */
+export type RoleAttributedAgentEvent = AgentEvent & {
+	teamRole?: "lead" | "teammate";
+};
+
+/** True when the event was forwarded from a team teammate (teamRole "teammate"). */
+export function isTeammateAgentEvent(event: AgentEvent): boolean {
+	const role = (event as { teamRole?: string }).teamRole;
+	return role === "teammate";
+}
+
+function stampTeammateRole(event: AgentEvent): RoleAttributedAgentEvent {
+	return { ...event, teamRole: "teammate" };
+}
+
 export interface SubscribeToAgentEventsOptions
 	extends RuntimeHostSubscribeOptions {
 	/**
@@ -92,7 +116,9 @@ export interface SubscribeToAgentEventsOptions
 	 * interleave with lead output on shared stdout in headless mode; consumers
 	 * that observe subagents (the interactive subagents view) use this channel
 	 * instead. Usage events still flow through the main stream so session cost
-	 * totals include delegated work.
+	 * totals include delegated work; they are stamped with the teammate role
+	 * (see {@link isTeammateAgentEvent}) so the UI can keep them out of the
+	 * main agent's context-occupancy display.
 	 */
 	onTeammateEvent?: (event: AgentEvent) => void;
 }
@@ -136,9 +162,13 @@ export function subscribeToAgentEvents(
 			if (payload.teamRole === "teammate") {
 				// Keep usage events on the main stream so session totals update
 				// live, and route the rest to the teammate observer so delegated
-				// agents stay observable without interleaving lead output.
+				// agents stay observable without interleaving lead output. The
+				// forwarded usage event is stamped with the teammate role: it has
+				// no parentAgentId (teammates are top-level delegated agents), so
+				// without the stamp the UI could not tell it apart from the
+				// lead's own usage.
 				if (payload.event.type === "usage") {
-					emitAgentEvent(payload.event);
+					emitAgentEvent(stampTeammateRole(payload.event));
 				} else {
 					options?.onTeammateEvent?.(payload.event);
 				}

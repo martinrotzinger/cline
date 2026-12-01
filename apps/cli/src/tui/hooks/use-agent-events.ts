@@ -16,6 +16,7 @@ import {
 } from "../../utils/helpers";
 import type { ChatEntry, InlineStream, TuiProps } from "../types";
 import { parseCompactionNoticeMetadata } from "../utils/compaction-status";
+import { usageDeltaFromAgentEvent } from "./agent-usage-attribution";
 
 interface AgentEventDeps {
 	appendEntry: (entry: ChatEntry) => void;
@@ -130,7 +131,11 @@ export function useAgentEventHandlers(deps: AgentEventDeps) {
 			// live in the subagents view, not in the main transcript. The main
 			// transcript shows the parent's own spawn_agent tool call plus the
 			// collected result. Usage events still pass through so session cost
-			// accounting includes delegated work.
+			// accounting includes delegated work — but they must not move the
+			// status bar's context occupancy, which tracks the main agent's own
+			// latest request (usageDeltaFromAgentEvent drops the token fields of
+			// delegated agents: spawn_agent workers via their parentAgentId,
+			// team teammates via the runtime-stamped teammate role).
 			if (isSubAgentEvent(event) && event.type !== "usage") {
 				return;
 			}
@@ -314,11 +319,11 @@ export function useAgentEventHandlers(deps: AgentEventDeps) {
 					}
 					break;
 				case "usage":
-					addUsageDelta({
-						inputTokens: event.inputTokens,
-						outputTokens: event.outputTokens,
-						cost: event.cost,
-					});
+					// Delegated agents contribute to the session cost total but
+					// not to the context-occupancy display: while workers run,
+					// the bar holds the main agent's last-known context until
+					// the main agent's next own request reports.
+					addUsageDelta(usageDeltaFromAgentEvent(event));
 					break;
 			}
 		},
