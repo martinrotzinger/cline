@@ -21,6 +21,43 @@ This file is the secret sauce for working effectively in this codebase. It captu
 - When adding new feature flags, see this PR as a reference https://github.com/cline/cline/pull/7566
 - Additional instructions about making requests: @.clinerules/network.md
 
+## PTY-spawned CLI tests: scrub inherited runtime-personality env
+
+Integration tests that spawn the CLI in a PTY (tuistory / tui-test, debug
+harnesses) must explicitly sanitize inherited runtime-personality environment
+variables. The CLI selects its personality (hub daemon vs connector vs
+interactive run) from env sentinels BEFORE argument parsing, and any session
+that is itself hosted by a hub (agent sessions, CI runners inside such
+sessions) leaks those sentinels into every child process. An inherited
+`CLINE_RUN_AS_HUB_DAEMON=1` makes the spawned "CLI" silently boot as the hub
+daemon: it claims the hub instance lock, binds the hub port and blocks in the
+daemon keep-alive before the TUI ever renders — observed as an infinite,
+output-less test hang (or `exit 3` "another live Hub owns this data
+directory", or `[hub-daemon] fatal: EADDRINUSE`, depending on which process
+wins the race).
+
+Always pass an explicit, isolated environment to the child and unset at least
+these markers (see `buildCliEnv()` in
+`apps/cli/src/kline-m33-acceptance.tuistory.e2e.test.ts`):
+
+| Variable | Effect if inherited |
+|---|---|
+| `CLINE_RUN_AS_HUB_DAEMON` | Child boots as the hub daemon (claims lock + port, blocks before TUI) |
+| `CLINE_CONNECTOR_CLI_LAUNCH` | Connector-launch personality; points connector spawns at the parent's checkout |
+| `CLINE_CONNECTOR_SUPERVISED` | Connector supervision personality |
+| `CLINE_CONNECTOR_STARTING_INSTANCE` | Connector instance hand-off |
+| `CLINE_HUB_LAUNCHER_CLIENT` / `CLINE_HUB_LAUNCHER_VERSION` / `CLINE_HUB_LAUNCHER_TRANSPORT` | Hub launcher identity leak |
+| `CLINE_NO_INTERACTIVE` | Suppresses the interactive TUI |
+| `CI` / `VITEST` | Test-runner markers change CLI behavior/telemetry |
+
+With tuistory's `env` option (merged as `{...process.env, ...options.env}`),
+`KEY: undefined` reliably unsets an inherited value. Tests must never start a
+second Hub daemon, claim production Hub locks (`~/.cline/data/locks/hub/...`)
+or reuse an unrelated hub port — give CLI acceptance tests their own
+`CLINE_DIR`/`CLINE_DATA_DIR`, `CLINE_HUB_DISCOVERY_PATH` and `CLINE_HUB_PORT`.
+The same scrub applies when invoking the CLI directly from a shell that lives
+inside a hub-hosted session (`env -u CLINE_RUN_AS_HUB_DAEMON ... bun dist/index.js --help`).
+
 ## Searching the Codebase — Avoiding Build Output
 
 Several directories contain build output or generated code that produces
