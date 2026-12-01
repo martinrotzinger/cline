@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
 	type AgentEvent,
 	type AgentHooks,
@@ -22,6 +24,7 @@ import {
 	type UserInstructionConfigService,
 } from "@cline/core";
 import type { MessageWithMetadata } from "@cline/shared";
+import { resolveSessionDataDir } from "@cline/shared/storage";
 import { createCliCore } from "../../session/session";
 import { submitAndExitInTerminal } from "../../utils/approval";
 import type {
@@ -64,6 +67,64 @@ type RuntimeHooks = ReturnType<typeof createRuntimeHooks>;
 type StartedSession = Awaited<ReturnType<CliCore["start"]>>;
 type CurrentTurnInput = Omit<Parameters<CliCore["send"]>[0], "sessionId">;
 type CurrentTurnResult = Awaited<ReturnType<CliCore["send"]>>;
+/**
+ * The persisted-messages reader is tolerant: an unparseable file yields []
+ * with no error. On resume that would present a CORRUPT record as a silently
+ * empty session. Called when the reader returned nothing while the record's
+ * messages file exists with content — rethrows a descriptive error so the TUI
+ * surfaces the failure (Kline M3.3 / X.3: corrupted data must be recognized).
+ */
+async function assertPersistedMessagesReadable(
+	manager: {
+		get: (
+			sessionId: string,
+		) => Promise<{ messagesPath?: string | null } | undefined | null>;
+	},
+	sessionId: string,
+): Promise<void> {
+	const row = await Promise.resolve(manager.get(sessionId)).catch(
+		() => undefined,
+	);
+	let messagesPath = row?.messagesPath?.trim() || undefined;
+	if (!messagesPath) {
+		// Active-session records created by a non-readOnly resume (initial
+		// messages empty → no resumedArtifacts) do not carry artifacts, so
+		// fall back to the conventional session-dir layout.
+		const candidate = join(
+			resolveSessionDataDir(),
+			sessionId,
+			`${sessionId}.messages.json`,
+		);
+		if (existsSync(candidate)) {
+			messagesPath = candidate;
+		}
+	}
+	if (!messagesPath || !existsSync(messagesPath)) return;
+	const raw = readFileSync(messagesPath, "utf8").trim();
+	if (!raw) return;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		throw new Error(
+			`Failed to load session ${sessionId}: persisted messages file is corrupt and unreadable (${messagesPath})`,
+		);
+	}
+	const messages = Array.isArray(parsed)
+		? parsed
+		: (parsed as { messages?: unknown } | null)?.messages;
+	if (!Array.isArray(messages)) {
+		throw new Error(
+			`Failed to load session ${sessionId}: persisted messages file has an invalid structure (${messagesPath})`,
+		);
+	}
+	if (messages.length > 0) {
+		throw new Error(
+			`Failed to load session ${sessionId}: persisted messages could not be read from ${messagesPath}`,
+		);
+	}
+}
+
 export type SessionConnectionUpdate = Parameters<
 	CliCore["updateSessionConnection"]
 >[1];
@@ -480,6 +541,13 @@ export function createInteractiveSessionRuntime(input: {
 		}
 		try {
 			const messages = (await manager.readMessages(sessionId)) ?? [];
+			if (messages.length === 0) {
+				// M3.3/X.3: the persisted-messages reader is tolerant and
+				// returns [] for an unparseable file — without this check a
+				// corrupt record would resume as a silently EMPTY session.
+				// Recognize the corruption explicitly so the TUI can surface it.
+				await assertPersistedMessagesReadable(manager, sessionId);
+			}
 			return {
 				messages,
 				status: activeSessionId === sessionId ? "read" : "stale",
