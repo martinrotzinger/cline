@@ -478,11 +478,11 @@ export class UnifiedSessionPersistenceService {
 			});
 			if (!changed.updated) continue;
 
-			await this.teamChildren.applyStatusToRunningChildSessions(
-				latest.sessionId,
-				"failed",
-			);
-
+			// Child sessions are NOT cascaded here: each child row shares the
+			// dead root pid and reconciles on its own, writing its OWN stale
+			// marker. A status-only cascade would strip that marker, and the
+			// restore layer maps stale-marked rows to "interrupted" (spec
+			// M3.3/X.2) instead of surfacing them as plain "failed".
 			const manifest = buildManifestFromRow(latest, {
 				status: "failed",
 				endedAt: detectedAt,

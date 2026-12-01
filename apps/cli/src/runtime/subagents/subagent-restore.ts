@@ -83,8 +83,17 @@ function readRowIterations(value: unknown): number | undefined {
  * Persisted session status → registry status. Non-terminal statuses become
  * undefined so the registry coerces them to "interrupted" (the agent cannot
  * still be running after a process restart).
+ *
+ * A terminal status carrying the stale-reconciler marker (dead external PID)
+ * is also interrupted, not failed: the row was force-terminated because its
+ * owning process disappeared (crash / SIGKILL) — spec M3.3/X.2 requires
+ * restored subagents of a crashed process to surface as "interrupted".
  */
 function statusFromRow(row: SessionRecord): SubAgentStatus | undefined {
+	const marker = row.metadata?.terminal_marker;
+	if (typeof marker === "string" && marker.length > 0) {
+		return undefined;
+	}
 	switch (row.status) {
 		case "completed":
 			return "completed";
