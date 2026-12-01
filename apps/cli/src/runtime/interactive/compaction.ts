@@ -9,6 +9,10 @@ import {
 	toProviderConfig,
 } from "@cline/core";
 import type { MessageWithMetadata } from "@cline/shared";
+import {
+	lookupCatalogModel,
+	resolveModelMaxInputTokens,
+} from "../../utils/model-info";
 import type { Config } from "../../utils/types";
 
 const FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS = 64_000;
@@ -60,16 +64,25 @@ export async function compactInteractiveMessages(input: {
 	canonicalMessages: MessageWithMetadata[];
 	compactionState?: SessionCompactionState;
 }> {
-	const modelInfo = input.config.knownModels?.[input.config.modelId];
-	const compactionModelInfo = modelInfo
-		? {
-				...modelInfo,
-				id: modelInfo.id ?? input.config.modelId,
-			}
-		: {
-				id: input.config.modelId,
-				maxInputTokens: FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS,
-			};
+	const catalogModelInfo = lookupCatalogModel(
+		input.config.modelId,
+		input.config.knownModels,
+	);
+	// Shared with the status bar: folds the configured context window and the
+	// catalog entry into the same effective limit the runtime uses, so manual
+	// compaction budgets a custom model instead of dropping to the 64k
+	// fallback. The fallback stays for models with no known limit anywhere.
+	const resolvedMaxInputTokens = resolveModelMaxInputTokens(input.config);
+	const compactionModelInfo = {
+		...(catalogModelInfo ?? {}),
+		id: catalogModelInfo?.id ?? input.config.modelId,
+		maxInputTokens:
+			resolvedMaxInputTokens ??
+			catalogModelInfo?.maxInputTokens ??
+			(!catalogModelInfo
+				? FALLBACK_MANUAL_COMPACTION_MAX_INPUT_TOKENS
+				: undefined),
+	};
 	const compact = createContextCompactionPrepareTurn(
 		{
 			providerConfig: resolveCompactionProviderConfig(

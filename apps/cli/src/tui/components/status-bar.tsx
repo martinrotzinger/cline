@@ -1,11 +1,17 @@
 import type { AgentMode } from "@cline/core";
 import { useTerminalDimensions } from "@opentui/react";
+import { candidateModelIds } from "../../utils/model-info";
 import {
 	shouldShowCliUsageCost,
 	shouldShowCliUsageCoveredBySubscription,
 } from "../../utils/usage-cost-display";
 import { useTheme } from "../hooks/use-theme";
 import { HOME_VIEW_MAX_WIDTH } from "../types";
+import { formatTokenCount } from "../utils/compaction-status";
+
+// The effective context-limit resolver lives in utils/model-info so the
+// status bar and manual compaction share one core-backed implementation.
+export { resolveModelMaxInputTokens } from "../../utils/model-info";
 
 // U+23F5 is missing from most Linux monospace fonts, so fall back to U+25B6 there.
 const AUTO_APPROVE_GLYPH =
@@ -57,12 +63,33 @@ function formatCostText(providerId: string, totalCost: number): string {
 	return formatCost(totalCost);
 }
 
+function contextUsagePercent(used: number, total: number): number {
+	return Math.min(100, Math.max(0, Math.round((used / total) * 100)));
+}
+
 export function formatStatusBarUsageText(input: {
 	totalTokens: number;
 	totalCost: number;
 	providerId: string;
+	/**
+	 * Known input limit for the active model. When present the bar renders
+	 * "used / total (pct%)" (e.g. `48.2k / 262.1k (18%)`); without one only
+	 * the raw token count is shown so no capacity is invented.
+	 */
+	maxInputTokens?: number;
 }): string {
-	const tokens = `(${input.totalTokens.toLocaleString()})`;
+	const limit =
+		typeof input.maxInputTokens === "number" &&
+		Number.isFinite(input.maxInputTokens) &&
+		input.maxInputTokens > 0
+			? input.maxInputTokens
+			: undefined;
+	const tokens =
+		limit !== undefined
+			? `${formatTokenCount(input.totalTokens)} / ${formatTokenCount(
+					limit,
+				)} (${contextUsagePercent(input.totalTokens, limit)}%)`
+			: `(${input.totalTokens.toLocaleString()})`;
 	const costText = formatCostText(input.providerId, input.totalCost);
 
 	if (!costText) {
@@ -80,9 +107,7 @@ function lookupModelInfo(
 	knownModels?: Record<string, unknown>,
 ): { name?: string } | undefined {
 	if (!knownModels) return undefined;
-	const candidates = [modelId, modelId.split("/").pop()];
-	for (const key of candidates) {
-		if (!key) continue;
+	for (const key of candidateModelIds(modelId)) {
 		const hit = knownModels[key] as { name?: string } | undefined;
 		if (hit) return hit;
 	}
@@ -106,23 +131,6 @@ export function resolveModelDisplayName(config: {
 		displayName = `ClinePass: ${displayName}`;
 	}
 	return displayName;
-}
-
-export function resolveModelMaxInputTokens(config: {
-	modelId: string;
-	knownModels?: Record<string, unknown>;
-}): number | undefined {
-	const info = (lookupModelInfo(config.modelId, config.knownModels) ?? {}) as {
-		maxInputTokens?: number;
-		contextWindow?: number;
-	};
-	if (typeof info.maxInputTokens === "number" && info.maxInputTokens > 0) {
-		return info.maxInputTokens;
-	}
-	if (typeof info.contextWindow === "number" && info.contextWindow > 0) {
-		return info.contextWindow;
-	}
-	return undefined;
 }
 
 export interface StatusBarCloud {
@@ -207,6 +215,7 @@ export function StatusBar(props: StatusBarProps) {
 		totalTokens,
 		totalCost,
 		providerId: props.providerId,
+		maxInputTokens: hasMaxInputTokens ? maxInputTokens : undefined,
 	});
 	const contextText = bar
 		? ` ${bar.filled}${bar.empty} ${usageText}`

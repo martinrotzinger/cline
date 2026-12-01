@@ -7,7 +7,10 @@ import { resolveSlashCommand } from "../commands/slash-command-registry";
 import { ForkConfirmContent } from "../components/dialogs/fork-confirm";
 import { HelpDialogContent } from "../components/dialogs/help-dialog";
 import { withLoadingDialog } from "../components/dialogs/loading-dialog";
-import { useSession } from "../contexts/session-context";
+import {
+	nextContextSizeAfterCompaction,
+	useSession,
+} from "../contexts/session-context";
 import type { AppView, TuiProps } from "../types";
 import { hydrateSessionMessages } from "../utils/hydrate-messages";
 import type { LocalSlashCommandInvocation } from "../utils/skill-command-input";
@@ -148,6 +151,16 @@ export function useLocalCommandActions(input: {
 						}
 					: entry,
 			);
+			if (result.compacted) {
+				// Drop the status bar's context reading right away instead of
+				// waiting for the next request to report the compacted size.
+				session.setLastTotalTokens(
+					nextContextSizeAfterCompaction(
+						session.lastTotalTokens,
+						result.contextEstimate,
+					),
+				);
+			}
 		} catch (error) {
 			const cancelled =
 				error instanceof Error &&

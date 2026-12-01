@@ -106,7 +106,7 @@ export async function applyInteractiveModelChange(input: {
 	config: Config;
 	providerSettingsManager: Pick<
 		ProviderSettingsManager,
-		"getProviderSettings" | "saveProviderSettings"
+		"getProviderSettings" | "saveProviderSettings" | "getProviderConfig"
 	>;
 	sessionRuntime: Pick<
 		ReturnType<typeof createInteractiveSessionRuntime>,
@@ -132,6 +132,13 @@ export async function applyInteractiveModelChange(input: {
 		model: config.modelId,
 		...(reasoning === undefined ? {} : { reasoning }),
 	});
+	// Re-resolve the configured context limit for the active provider so the
+	// status bar and manual compaction follow model/provider switches (a
+	// catalog entry alone cannot describe custom OpenAI-compatible models).
+	config.configuredContextWindow = providerSettingsManager.getProviderConfig(
+		config.providerId,
+		{ includeKnownModels: false },
+	)?.maxInputTokens;
 
 	// Provider changes affect more than the model connection: startup resolves
 	// the endpoint, headers, provider-specific options, tools, and plugins. Rebuild

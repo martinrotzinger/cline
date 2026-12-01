@@ -111,6 +111,14 @@ export interface InteractiveCompactionResult {
 	messagesAfter: number;
 	workingContextMessagesAfter?: number;
 	compacted: boolean;
+	/**
+	 * Request-input estimates for the compacted conversation, measured with the
+	 * same estimator immediately before and after compaction. The status bar
+	 * rescales its provider-reported context size by `after / before` (a
+	 * scale-free ratio) so the bar drops right away instead of waiting for the
+	 * next request's real usage.
+	 */
+	contextEstimate?: { before: number; after: number };
 }
 
 export interface UserInputAttachments {

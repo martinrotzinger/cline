@@ -1004,6 +1004,7 @@ export async function runCli(): Promise<void> {
 		}
 
 		let knownModels: Config["knownModels"];
+		let configuredContextWindow: number | undefined;
 		let providerDefaultModelId: string | undefined;
 		try {
 			const persistedProviderConfig = providerSettingsManager.getProviderConfig(
@@ -1012,6 +1013,10 @@ export async function runCli(): Promise<void> {
 					includeKnownModels: false,
 				},
 			);
+			// ProviderSettings.contextWindow is the runtime's configured input
+			// limit (ProviderConfig.maxInputTokens); surface it on the TUI config
+			// so custom models absent from the catalog still get a context bar.
+			configuredContextWindow = persistedProviderConfig?.maxInputTokens;
 			const catalogOptions = isInteractive
 				? {
 						loadLatestOnInit: true,
@@ -1074,6 +1079,7 @@ export async function runCli(): Promise<void> {
 				CLINE_DEFAULT_MODEL_ID,
 			apiKey: apiKey ?? "",
 			knownModels,
+			configuredContextWindow,
 			systemPrompt: await resolveSystemPrompt({
 				cwd,
 				explicitSystemPrompt: args.systemPrompt,

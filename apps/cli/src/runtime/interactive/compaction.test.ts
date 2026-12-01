@@ -100,6 +100,39 @@ describe("compactInteractiveMessages", () => {
 		expect(result.compactionState?.source_message_count).toBe(3);
 	});
 
+	it("uses the configured context window instead of the 64k fallback for custom models", async () => {
+		const messages = [{ role: "user" as const, content: "first request" }];
+		const config = createConfig();
+		// Custom OpenAI-compatible model: no catalog entry, only an explicitly
+		// configured context window — the same shape the status bar resolves.
+		config.providerId = "openai-compatible";
+		config.modelId = "mimo-flash";
+		config.knownModels = {};
+		config.configuredContextWindow = 262_144;
+		let compactedModel:
+			| { id?: string; info?: { maxInputTokens?: number } }
+			| undefined;
+		config.compaction = {
+			compact: (context: CoreCompactionContext) => {
+				compactedModel = context.model;
+				return { messages: [{ role: "user" as const, content: "summary" }] };
+			},
+		};
+
+		await compactInteractiveMessages({
+			config,
+			providerSettingsManager: createProviderSettingsManager(),
+			sessionId: "session",
+			messages,
+		});
+
+		expect(compactedModel).toBeDefined();
+		// Same effective limit as resolveModelMaxInputTokens/the status bar —
+		// not the fallback, and not a value invented by this module.
+		expect(compactedModel?.info?.maxInputTokens).toBe(262_144);
+		expect(compactedModel?.id).toBe("mimo-flash");
+	});
+
 	it("resolves manual compaction provider config from persisted OAuth settings", () => {
 		const manager = createProviderSettingsManager();
 		manager.saveProviderSettings({

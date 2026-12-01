@@ -1009,6 +1009,12 @@ export {
 	createCompactionStateAwarePrepareTurn,
 	createContextCompactionPrepareTurn,
 } from "./extensions/context/compaction";
+// Effective context-limit resolution shared by compaction, the gateway, and
+// hosts that need the same limit the runtime uses (e.g. the CLI status bar).
+export {
+	resolveEffectiveMaxInputTokens,
+	resolveProviderMaxInputTokens,
+} from "./extensions/context/compaction-shared";
 export { summarizeConversation } from "./extensions/context/summarize-conversation";
 export {
 	CLINE_PLUGIN_RUNTIME_DIR_ENV,

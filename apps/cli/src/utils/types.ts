@@ -20,6 +20,16 @@ export type CliCompactionMode = "agentic" | "basic" | "kline" | "off";
 export interface Config extends Omit<CoreSessionConfig, "apiKey" | "mode"> {
 	apiKey: string;
 	knownModels?: Record<string, Llms.ModelInfo>;
+	/**
+	 * Provider-wide input limit for the active provider
+	 * (`ProviderSettings.contextWindow` → `ProviderConfig.maxInputTokens`),
+	 * resolved at startup and refreshed on every model/provider change so the
+	 * status bar and manual compaction see the same configured limit the
+	 * runtime resolves. Kept separate from `providerConfig` because a full
+	 * `providerConfig` snapshot would override model/reasoning resolution in
+	 * the compaction and runtime-bootstrap paths.
+	 */
+	configuredContextWindow?: number;
 	loggerConfig?: RuntimeLoggerConfig;
 	verbose: boolean;
 	timeoutSeconds?: number;

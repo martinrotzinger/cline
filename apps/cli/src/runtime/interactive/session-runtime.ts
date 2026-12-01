@@ -23,7 +23,10 @@ import {
 	type ToolApprovalResult,
 	type UserInstructionConfigService,
 } from "@cline/core";
-import type { MessageWithMetadata } from "@cline/shared";
+import {
+	estimateRequestInputTokens,
+	type MessageWithMetadata,
+} from "@cline/shared";
 import { resolveSessionDataDir } from "@cline/shared/storage";
 import { createCliCore } from "../../session/session";
 import { submitAndExitInTerminal } from "../../utils/approval";
@@ -953,6 +956,7 @@ export function createInteractiveSessionRuntime(input: {
 		messagesAfter: number;
 		workingContextMessagesAfter?: number;
 		compacted: boolean;
+		contextEstimate?: { before: number; after: number };
 	}> => {
 		if (input.config.compaction?.enabled === false) {
 			throw new Error(
@@ -975,6 +979,18 @@ export function createInteractiveSessionRuntime(input: {
 		if (messagesBefore === 0) {
 			return { messagesBefore: 0, messagesAfter: 0, compacted: false };
 		}
+		// Scale-free before/after estimate of the request input, mirroring the
+		// args manual compaction passes to the core pipeline (empty system
+		// prompt/tools). Lets the status bar rescale its provider-reported
+		// context size immediately after compaction instead of staying stale
+		// until the next request.
+		const estimateBefore = estimateRequestInputTokens({
+			systemPrompt: "",
+			messages: messages.filter(
+				(message) => message.metadata?.displayOnly !== true,
+			),
+			tools: [],
+		});
 		const sessionRecord = await manager.get(sourceSessionId);
 		if (sessionRecord?.status === "running") {
 			throw new Error(
@@ -1018,11 +1034,24 @@ export function createInteractiveSessionRuntime(input: {
 		if (!updated.updated) {
 			throw new Error("Compaction could not be saved. Try again.");
 		}
+		const estimateAfter = estimateRequestInputTokens({
+			systemPrompt: "",
+			messages: result.compactionState.messages,
+			tools: [],
+		});
 		return {
 			messagesBefore,
 			messagesAfter: result.canonicalMessages.length,
 			workingContextMessagesAfter: result.compactionState?.messages.length,
 			compacted: true,
+			...(estimateBefore > 0
+				? {
+						contextEstimate: {
+							before: estimateBefore,
+							after: estimateAfter,
+						},
+					}
+				: {}),
 		};
 	};
 

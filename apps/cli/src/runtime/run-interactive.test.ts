@@ -83,6 +83,11 @@ describe("applyInteractiveModelChange", () => {
 			providers: {},
 			modes: {},
 		}));
+		const configuredContextWindowSpy = vi.fn((): Config["providerConfig"] => ({
+			providerId: "openai-compatible",
+			modelId: "custom-model",
+			maxInputTokens: 131_072,
+		}));
 		const ensureReady = vi.fn(async () => {});
 		const restartWithCurrentMessages = vi.fn(async () => {});
 		const updateCurrentSessionConnection = vi.fn(async () => {});
@@ -92,6 +97,7 @@ describe("applyInteractiveModelChange", () => {
 			providerSettingsManager: {
 				getProviderSettings,
 				saveProviderSettings,
+				getProviderConfig: configuredContextWindowSpy,
 			},
 			sessionRuntime: {
 				ensureReady,
@@ -115,6 +121,13 @@ describe("applyInteractiveModelChange", () => {
 			providerId: "openai-compatible",
 			modelId: "custom-model",
 		});
+		// Model switches must re-resolve the configured context window so the
+		// status bar follows a change that the catalog cannot describe.
+		expect(configuredContextWindowSpy).toHaveBeenCalledWith(
+			"openai-compatible",
+			{ includeKnownModels: false },
+		);
+		expect(config.configuredContextWindow).toBe(131_072);
 		expect(ensureReady.mock.invocationCallOrder[0]).toBeLessThan(
 			restartWithCurrentMessages.mock.invocationCallOrder[0] ?? 0,
 		);
@@ -141,6 +154,14 @@ describe("resumeInteractiveSession", () => {
 	it("starts the selected session directly without ensuring an empty session first", async () => {
 		const messages = [
 			{ id: "message-1", role: "user" as const, content: "hello" },
+			{
+				id: "message-2",
+				role: "assistant" as const,
+				content: "hi",
+				// Restored context size must come from the last assistant call's
+				// input tokens, not from accumulated session usage.
+				metrics: { inputTokens: 42_000 },
+			},
 		];
 		const ensureReady = vi.fn(async () => {});
 		const resumeSession = vi.fn(async () => {
@@ -173,6 +194,8 @@ describe("resumeInteractiveSession", () => {
 		expect(result).toMatchObject({
 			messages,
 			totalCost: 0.42,
+			// Session restore feeds the status bar an absolute context size.
+			currentContextSize: 42_000,
 		});
 		expect(process.env.CLINE_HOOK_AGENT_RESUME).toBe("1");
 	});

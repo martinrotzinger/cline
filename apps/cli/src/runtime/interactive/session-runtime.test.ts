@@ -365,7 +365,17 @@ describe("createInteractiveSessionRuntime", () => {
 			messagesAfter: messages.length,
 			workingContextMessagesAfter: compactionState.messages.length,
 			compacted: true,
+			contextEstimate: {
+				before: expect.any(Number),
+				after: expect.any(Number),
+			},
 		});
+		// The status bar rescales its context reading by after/before, so the
+		// compacted conversation must estimate smaller than the transcript.
+		expect(result.contextEstimate?.before).toBeGreaterThan(0);
+		expect(result.contextEstimate?.after).toBeLessThan(
+			result.contextEstimate?.before ?? 0,
+		);
 		expect(manager.start).toHaveBeenCalledTimes(1);
 		expect(manager.stop).not.toHaveBeenCalled();
 		expect(manager.readMessages).toHaveBeenCalledWith(sessionId);

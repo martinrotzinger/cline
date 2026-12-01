@@ -69,6 +69,31 @@ export function nextUsageTokenDisplay(
 	return inputTokens > 0 ? inputTokens : previousTotalTokens;
 }
 
+/**
+ * Rescale the displayed context size right after a manual compaction.
+ *
+ * `before`/`after` are request-input estimates produced by the same token
+ * estimator, so their ratio is scale-free: multiplying the provider-reported
+ * context size by it moves the status bar down immediately without re-snapping
+ * to a different scale when the next request's real usage lands (the same
+ * approach as the VS Code context-window bar). Without usable numbers the
+ * previous value is kept rather than inventing an occupancy.
+ */
+export function nextContextSizeAfterCompaction(
+	previousTotalTokens: number,
+	estimate: { before: number; after: number } | undefined,
+): number {
+	if (
+		!(previousTotalTokens > 0) ||
+		!estimate ||
+		!(estimate.before > 0) ||
+		!(estimate.after >= 0)
+	) {
+		return previousTotalTokens;
+	}
+	return Math.ceil(previousTotalTokens * (estimate.after / estimate.before));
+}
+
 export function SessionProvider(props: {
 	config: TuiProps["config"];
 	initialEntries?: ChatEntry[];
