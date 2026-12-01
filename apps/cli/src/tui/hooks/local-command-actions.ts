@@ -75,7 +75,7 @@ export function runLocalSlashCommandAction(
 		input.openHelp();
 		return true;
 	}
-	if (normalized === "history") {
+	if (normalized === "history" || normalized === "resume") {
 		input.openHistory();
 		return true;
 	}

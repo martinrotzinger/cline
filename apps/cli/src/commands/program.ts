@@ -46,6 +46,10 @@ export function addRootOptions(cmd: Command): Command {
 				"Open the terminal user interface (TUI) for interactive sessions",
 			)
 			.option("--id <session-id>", "Resume an existing session by ID")
+			.option(
+				"--resume <session-id>",
+				"Resume an existing session by ID (alias of --id)",
+			)
 			.option("-P, --provider <id>", "Provider id (default: cline)")
 			.option(
 				"-k, --key <api-key>",
@@ -139,7 +143,7 @@ export function commanderToParsedArgs(program: Command): ParsedArgs {
 		thinking: false,
 		reasoningEffort: undefined,
 		defaultToolAutoApprove: true,
-		id: opts.id,
+		id: opts.resume ?? opts.id,
 	};
 
 	// Approval: last-wins semantics

@@ -24,6 +24,7 @@ export type LocalSlashCommandName =
 	| "undo"
 	| "clear"
 	| "history"
+	| "resume"
 	| "agents"
 	| "quit"
 	| "help";
@@ -106,6 +107,10 @@ const TUI_LOCAL_COMMANDS: Array<{
 		description: "View session history",
 	},
 	{
+		name: "resume",
+		description: "Resume a previous session",
+	},
+	{
 		name: "agents",
 		description: "View subagents (live delegation inspect)",
 	},
@@ -133,6 +138,7 @@ const SYSTEM_COMMAND_ORDER = [
 	"clear",
 	"team",
 	"history",
+	"resume",
 	"agents",
 	"help",
 	"quit",
