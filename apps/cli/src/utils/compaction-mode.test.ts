@@ -77,7 +77,8 @@ describe("CLI compaction mode helpers", () => {
 
 	it("cycles TUI choices in a stable order", () => {
 		expect(getNextCliCompactionMode("basic")).toBe("agentic");
-		expect(getNextCliCompactionMode("agentic")).toBe("off");
+		expect(getNextCliCompactionMode("agentic")).toBe("kline");
+		expect(getNextCliCompactionMode("kline")).toBe("off");
 		expect(getNextCliCompactionMode("off")).toBe("basic");
 	});
 });

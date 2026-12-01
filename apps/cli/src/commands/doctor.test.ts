@@ -289,6 +289,10 @@ describe("runDoctorCommand", () => {
 	});
 
 	it("doctor --fix clears wedged hub startup artifacts when no server is actually running", async () => {
+		// The owner-context resolution branches on CLINE_BUILD_ENV; a leaked
+		// `production` from a surrounding session would silently point the
+		// fix at the production discovery path instead of the test's fixture.
+		vi.stubEnv("CLINE_BUILD_ENV", "development");
 		const cwd = mkdtempSync(path.join(os.tmpdir(), "doctor-hub-fix-"));
 		tempDirs.push(cwd);
 		const discoveryPath = path.join(cwd, ".hub-discovery.json");

@@ -1574,7 +1574,16 @@ describe("runCli lightweight command dispatch", () => {
 		runtimeMocks.runAgent.mockClear();
 
 		forcePromptModeInput();
-		process.argv = ["bun", "src/index.ts", "/team find the bug"];
+		// One-shot runs default to yolo (nobody at the keyboard to approve),
+		// and yolo disables agent teams in the built config. Opt out explicitly
+		// so the assertion covers the "enables teams" contract itself.
+		process.argv = [
+			"bun",
+			"src/index.ts",
+			"--auto-approve",
+			"false",
+			"/team find the bug",
+		];
 
 		const { runCli } = await import("./main");
 
