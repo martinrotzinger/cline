@@ -6,7 +6,7 @@ import {
 	type TextareaRenderable,
 } from "@opentui/core";
 import { useDialogState } from "@opentui-ui/dialog/react";
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import {
 	readClipboardImageDataUrl,
 	readImagePasteAttachment,
@@ -82,6 +82,28 @@ export function InputBar(props: InputBarProps) {
 	// useDialogKeyboard handlers. The dialog library restores focus here
 	// when the last dialog closes.
 	const isDialogOpen = useDialogState((s) => s.isOpen);
+
+	// After the last dialog closes, actively (re-)focus the textarea. The
+	// dialog manager only restores its savedFocus target — which can be a
+	// stale or destroyed renderable when the textarea remounted while the
+	// dialog was open (`key={inputKey}` bumps on submit) — and the
+	// `focused={!isDialogOpen}` prop flip alone does not take keyboard
+	// focus. Observed as: keystrokes silently dropped after closing a
+	// dialog (e.g. /agents) until restart — the M3.3 acceptance suite
+	// reproduced it deterministically. The small delay runs AFTER the
+	// dialog manager's own 1ms restore so this focus wins.
+	const wasDialogOpenRef = useRef(false);
+	// biome-ignore lint/correctness/useExhaustiveDependencies: inputRef is a stable ref; only the dialog transition should re-run this
+	useEffect(() => {
+		if (isDialogOpen) {
+			wasDialogOpenRef.current = true;
+			return;
+		}
+		if (!wasDialogOpenRef.current) return;
+		wasDialogOpenRef.current = false;
+		const timer = setTimeout(() => inputRef.current?.focus(), 50);
+		return () => clearTimeout(timer);
+	}, [isDialogOpen]);
 
 	const onSubmitRef = useRef(onSubmit);
 	onSubmitRef.current = onSubmit;
