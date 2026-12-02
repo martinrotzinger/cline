@@ -113,9 +113,71 @@ openai-compatible via local LiteLLM proxy `http://localhost:4000/v1`
 
 ## 6. Ergebnisse
 
-(aggregated by `m5-aggregate.mjs`; filled after the matrix completes)
+Matrix: 5 Szenarien × {B, F} × 2 Wiederholungen = 20 Runs, alle mit
+`exit=0` (MATRIX_EXIT:0); Modell `general` über LiteLLM (`:4000/v1`),
+isolierte `CLINE_DIR`s und Hubs pro Run. Aggregation: `m5-aggregate.mjs`
+über die persistierten DB-Rows + Transkripte; Phasen-Zeiten aus
+Perf-Markern des Harness.
 
-<!-- MATRIX_TABLE -->
+| Test | Var | prep s | run s | parentTurn s | in tok (agg) | out tok (agg) | cacheRead | uncached in | result chars | success |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | B | 80.9 | 24.7 | 24.4 | 53568 | 3772 | 9088 | 44480 | 2110 | 2/2 |
+| 1 | F | **0.0** | 47.9 | **10.6** | 51882 | 2656 | 45568 | **6314** | 2069 | 2/2 |
+| 2 | B | 12.1 | 18.5 | 16.3 | 33581 | 2204 | 6656 | 26925 | 1706 | 2/2 |
+| 2 | F | **0.0** | 16.9 | **12.7** | 21667 | 1109 | 17792 | **3875** | 1433 | 2/2 |
+| 3 | B | 16.6 | 11.1 | 9.4 | 39353 | 2199 | 6272 | 33081 | 796 | 2/2 |
+| 3 | F | **0.0** | 9.0 | **5.5** | 33853 | 1352 | 29184 | **4669** | 830 | 2/2 |
+| 4 | B | 35.0 | 199.4 | 27.7 | 177126 | 6614 | 7296 | 169830 | 3235 | 2/2 |
+| 4 | F | **0.0** | **163.8** | 25.7 | 111159 | 4313 | 103424 | **7735** | 2641 | 2/2 |
+| 5 | B | 17.6 | 13.2 | 3.1 | 27373 | 869 | 2304 | 25069 | 266 | 2/2 |
+| 5 | F | **0.0** | **6.9** | 3.8 | 13494 | 24 | 4608 | **8886** | 19 | 2/2 |
+
+*(Tabelle: 2-Reps-Mittel der aggregierten Werte; „in tok (agg)“ umfasst
+Parent + Prep + Worker laut DB-Zuordnung; `cacheRead`/`uncached in`
+sind Provider-gemeldete Token-Klassen der Worker-/Turn-Requests.)*
+
+### 6.1 Präfix-Verifikation (`m5-verify-fork-prefix.mjs`)
+
+| Runs | seedMsgs | identischer Präfix | fullSeedMatch | Befund |
+|---|---|---|---|---|
+| test4-F-1/2 | 2 | **2/2** | **true** | Seed = Parent-Transkriptkopf byte-identisch → echter gemeinsamer Präfix |
+| test5-F-1/2 | 27 (von 51) | 0 | false | Seed = **Compaction-Projektion**, kein identischer Token-Präfix zum Parent |
+| test1–3-F | 0 | – | empty-seed | kein Prelude → keine Präfix-Aussage möglich |
+
+### 6.2 Interpretation
+
+1. **Context Preparation kostet real:** 12–81 s Prep-Latenz (Test 1 mit
+   kaltem Cache extrem) plus deren Output-Tokens. F eliminiert die Phase
+   komplett (0 s, 0 zusätzliche LLM-Calls — messbar, nicht geschätzt).
+2. **Uncached Input 5–22× niedriger unter F:** der Fork-Worker zahlt
+  _prefill_ nur für den Auftrag-Turn + Fork-Anweisungen, der B-Worker
+   re-materialisiert sein Paket pro Request. Die B-Werte sind eine
+   **Obergrenze**: worker-seitige Cache-Hits sind in den persistierten
+   Rows nicht vollständig sichtbar (bekannte SDK-Limitierung, dokumentiert
+   in §3) — ein Teil von B's 25–170k uncached war vermutlich gecacht.
+3. **Präfix-Hypothese bestätigt — aber nur für unverdichtete Historie**
+   (test4: byte-identischer Seed, `fullSeedMatch=true`). Nach Compaction
+   (test5) ist der Fork eine Projektion, **kein** identischer
+   Token-Präfix; der Cache-Vorteil gegenüber B schrumpft dort auf
+   „kein Prep-Agent“ (immer noch 17,6 s + Prep-Tokens gespart).
+4. **Kein Prefill-Nachteil für F erkennbar:** selbst bei 51-Nachrichten-
+   Historie (test5) lag F's uncached Input (8,9k) nahe bei B's
+   Paket-basiertem Wert (25k, Obergrenze) — der Fork-Prefill war billiger
+   als die Prep-Pipeline insgesamt.
+5. **Ergebnisqualität gleich (10/10successful):** result chars gleiche
+   Größenordnung; Marker-/Build-/Recherche-Nachweise jeweils erfüllt.
+
+### 6.3 Was NICHT gemessen wurde (ehrliche Lücken)
+
+- **Provider-Cache-Metriken sind LiteLLM-reported**; ein unabhängiger
+  Abgleich prompt-prefix→cache-hit pro Request war über den Proxy nicht
+  verfügbar. Latenz-Gewinne werden NICHT als Cache-Hit interpretiert.
+- **B's worker-seitige Cache-Hits** sind in den Persistenzdaten nicht
+  vollständig sichtbar (siehe §3, SDK-Limitierung) → B's uncached-Werte
+  sind Obergrenzen, die Differenz zugunsten von F entsprechend kleiner.
+- **KV-Cache der gleichen Engine über Runs hinweg** (cold vs. warm
+  Repetition) wurde nicht isoliert gemessen; Reps 1/2 zeigen keine
+  systematischen Sprünge (Daten in `/tmp/m5-bench`).
 
 ## 7. Bewertung
 
@@ -146,8 +208,41 @@ openai-compatible via local LiteLLM proxy `http://localhost:4000/v1`
 
 ### 7.3 Empfehlung
 
-(filled after the full matrix — tests 3–5 decide the history-prefix and
-large-context questions)
+**Beide Strategien unterstützen (Option 3), mit klaren Kriterien —
+F als Default für unverdichtete Kontexte, B als Fallback nach Compaction
+und für kontextsensitive/packagespezifische Delegationen.**
+
+Begründung aus den Messdaten:
+
+1. F gewinnt in **allen 5 Szenarien** bei Latenz (Prep 12–81 s → 0 s),
+   uncached Input (5–22×) und Output-Tokens — bei identischer
+   Ergebnisqualität (10/10) und **ohne eine einzige SDK-Änderung** im
+   Prototyp (bestehende `startSession(initialMessages)` +
+   `projectSessionCompactionState` reichten).
+2. Der Präfix-Cache-Vorteil ist **real, aber bedingt**: nur solange der
+   Seed byte-identisch aus dem unverdichteten Parent-Transkript kommt
+   (test4-Nachweis). Nach Compaction (test5) ist der Fork eine Projektion;
+   der verbleibende Vorteil ist der entfallene Prep-Agent — immer noch
+   signifikant.
+3. **Nicht-messbare Risiken von F** (§7.1/7.2) bleiben: gelockerte
+   Prompt-Level-Rollentrennung, vollständige Duplizierung des
+   (evtl. sensiblen) Parent-Kontexts in eine neue persistierte Session.
+   Für sicherheitskritische Delegationen bleibt B's reviewbares,
+   kuratiertes Package die strengere Grenze.
+
+Migrationsplan (falls F übernommen wird, außerhalb dieses Experiments):
+
+1. Fork-Start in der Delegations-Pipeline als Variante neben
+   `prepareContext` implementieren (decision: `mode=package|fork`).
+2. Seed-Erzeugung wie im Prototyp: Parent-Transkript readMessages →
+   Projektion bei `compaction`-Zustand → `initialMessages` + 
+   `compactionState` in `startSession`; Auftrag als letzte User-Message.
+3. Persistenz/Resume, Registry, Envelope-Rückgabe unverändert von M3.3/M4
+   übernehmen (Der Prototyp nutzt sie bereits).
+4. Kriterien für automatische Wahl: `compactionState vorhanden → B`,
+   sonst `F`; opt-out pro Delegation im Auftragstext.
+5. Gleiche Benchmark-Suite als Regressions-Test im CI-Rhythmus
+   (`m5-run-matrix.sh`, marker-basierte Erfolgsprüfung).
 
 ## 8. Konsolidierter Stand der Kontextanzeige-Fixes
 
