@@ -67,13 +67,20 @@ metadata); parent state is untouched; no shared mutable session.
 
 ## 3. Prefix-Cache-Empirie (vorläufig, Test 1)
 
-The fork session's accumulated usage carried `cacheReadTokens: 30,464` of
-33,981 gross input (LiteLLM-reported provider cache). The parent-config
-clone → identical prefix → provider prefix cache HIT is thus demonstrated
-for the `general` model via the local proxy. B's persisted subagent rows do
-NOT carry cache fields (SDK `subagentUsage` records input/output only) —
-cache comparison for B's subagents is therefore limited; documented as a
-measurement constraint, not imputed.
+Test 1 runs against a COLD parent (the delegation is the first submission),
+so there is no parent message history to share — the cached prefix there is
+the STATIC one: cloned parent config ⇒ byte-identical system prompt +
+tool definitions. The fork session's accumulated usage carried
+`cacheReadTokens: 30,464` of 33,981 gross input (LiteLLM-reported provider
+cache) — consistent with a static-prefix hit, NOT with history reuse
+(nothing to reuse yet). Whether the dynamic prefix (parent history before
+the task turn) also hits is exactly what tests 2/4/5 measure; the
+byte-identity of the seeded prefix is verified separately on those runs
+(`fork.messages[i] === parent.messages[i]` for the seeded range).
+
+B's persisted subagent rows do NOT carry cache fields (SDK `subagentUsage`
+records input/output only) — cache comparison for B's subagents is
+therefore limited; documented as a measurement constraint, not imputed.
 
 ## 4. Szenarien (reproduzierbar)
 
@@ -112,4 +119,51 @@ openai-compatible via local LiteLLM proxy `http://localhost:4000/v1`
 
 ## 7. Bewertung
 
-(filled after the matrix completes)
+### 7.1 Implementierungskomplexität (verifizierte Code-Fakten)
+
+| Aspect | B (Context Preparation) | F (Context Fork) |
+|---|---|---|
+| Extra moving parts | context-prep agent, package writer/reader, package→worker prompt assembly | none — `startSession` already accepts `initialMessages` + compaction state |
+| New SDK surface needed | already exists (M3.2/M3.3) | already exists (`createForkSessionMetadata`, `projectSessionCompactionState`) — prototype needed ZERO SDK changes |
+| Role separation | strong: worker gets a worker system prompt + task-scoped package | weakened at prompt level: fork inherits the MAIN agent's system prompt verbatim (required for prefix identity); task scoping comes only from the injected turn; isolation is session-level |
+| Data-flow surface | package contains a curated, auditable subset of context | fork sees the FULL parent history — everything the user told the main agent, including anything sensitive; auditable only via the parent transcript |
+| Failure modes | prep agent can fail/hallucinate the package (M3 already falls back to self-retrieval) | seed path is deterministic (file reads), essentially cannot "hallucinate" |
+| Compaction | package unaffected by parent compaction | needs compaction-state projection (implemented + exercised in test 5) |
+
+### 7.2 Trade-offs, die die Messdaten nicht zeigen
+
+1. **Prompt-level role separation (F):** the fork "believes" it is the main
+   agent. Acceptable for the benchmark; for production, a task turn with an
+   explicit worker contract (as the prototype injects) would have to carry
+   the role framing — which breaks byte-identity of the LAST message only
+   (prefix stays identical), so cacheability survives.
+2. **Security/privacy:** F duplicates the full parent context into a new
+   persisted session. B's package is an intentional, reviewable boundary.
+   Any migration of F must treat fork transcripts as parent-derived data.
+3. **Vendor coupling of cache numbers:** cacheRead figures are
+   LiteLLM/provider-reported; a latency win must not be read as a cache hit
+   without them (both are reported separately here).
+
+### 7.3 Empfehlung
+
+(filled after the full matrix — tests 3–5 decide the history-prefix and
+large-context questions)
+
+## 8. Konsolidierter Stand der Kontextanzeige-Fixes
+
+| Fix | Origin | Status in this worktree | Verification |
+|---|---|---|---|
+| A — Usage-Attribution (subagent usage must not move the main agent's context-occupancy display) | `cad-usage-display-fix` @ `ea5f39d69` (`feat/agent-delegation-context-display`) | cherry-picked as `020f0546e` | typecheck 0 errors; 12/12 attribution tests; biome clean |
+| B — Context-bar format `belegt / max (Prozent)` for custom models incl. `mimo` | `cline-agent-context` @ `f2cc258c6` | already an ancestor of `feat/agent-delegation-modes` (verified via `git merge-base --is-ancestor`); no action needed | status-bar renders the meter from `resolveModelMaxInputTokens` (`apps/cli/src/utils/model-info.ts`); unknown limits stay unknown (no invented ceilings) |
+
+Combined behavior (both fixes active, this worktree):
+
+- `mimo ██████░░░░ 48.2k / 262.1k (18 %)` — occupancy tracks the ACTIVE main
+  session and its effective model config only.
+- Delegated/subagent usage events keep contributing `outputTokens` + `cost`
+  to the cumulative session accounting, but never overwrite the occupancy
+  reading (`usageDeltaFromAgentEvent` drops only `inputTokens` for
+  delegated agents; the store keeps its last main-agent reading).
+- No separate integration work was needed beyond the cherry-pick; both
+  fixes were already validated in their origin worktrees and were not
+  reimplemented.
