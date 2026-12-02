@@ -2,3 +2,12 @@ title = "Cline SDK secret scanning"
 
 [extend]
 useDefault = true
+
+[allowlist]
+description = """
+Local LiteLLM proxy dummy key used by acceptance suites and experiment
+harnesses (never a real credential; the proxy only accepts it on
+localhost). Already committed verbatim in
+apps/cli/src/kline-m33-acceptance.tuistory.e2e.test.ts.
+"""
+regexes = ['''sk-1234567890''']
