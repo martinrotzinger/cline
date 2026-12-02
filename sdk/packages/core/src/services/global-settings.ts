@@ -58,6 +58,10 @@ const GlobalPlanActModeSchema = z.enum(["plan", "act"]);
 
 export type GlobalPlanActMode = z.infer<typeof GlobalPlanActModeSchema>;
 
+const GlobalDelegationModeSchema = z.enum(["off", "auto", "always"]);
+
+export type GlobalDelegationMode = z.infer<typeof GlobalDelegationModeSchema>;
+
 export const GlobalSettingsSchema = z
 	.object({
 		telemetryOptOut: z.boolean().default(false).catch(false),
@@ -65,6 +69,7 @@ export const GlobalSettingsSchema = z
 		compactionStrategy: GlobalCompactionStrategySchema.optional(),
 		compactionEnabled: z.boolean().optional().catch(undefined),
 		planActMode: GlobalPlanActModeSchema.optional().catch(undefined),
+		delegationMode: GlobalDelegationModeSchema.optional().catch(undefined),
 		toolAutoApprove: z.boolean().optional().catch(undefined),
 		tuiTheme: z.string().optional().catch(undefined),
 		cloudModelId: z.string().optional().catch(undefined),
@@ -81,6 +86,7 @@ export const GlobalSettingsSchema = z
 			compactionStrategy?: GlobalCompactionStrategy;
 			compactionEnabled?: boolean;
 			planActMode?: GlobalPlanActMode;
+			delegationMode?: GlobalDelegationMode;
 			toolAutoApprove?: boolean;
 			tuiTheme?: string;
 			cloudModelId?: string;
@@ -100,6 +106,9 @@ export const GlobalSettingsSchema = z
 		}
 		if (settings.planActMode) {
 			normalized.planActMode = settings.planActMode;
+		}
+		if (settings.delegationMode) {
+			normalized.delegationMode = settings.delegationMode;
 		}
 		if (settings.toolAutoApprove !== undefined) {
 			normalized.toolAutoApprove = settings.toolAutoApprove;
@@ -316,6 +325,16 @@ export function readPlanActModeGlobally(): GlobalPlanActMode | undefined {
 
 export function setPlanActModeGlobally(planActMode: GlobalPlanActMode): void {
 	writeGlobalSettings({ ...readGlobalSettings(), planActMode });
+}
+
+export function readDelegationModeGlobally(): GlobalDelegationMode {
+	return readGlobalSettings().delegationMode ?? "off";
+}
+
+export function setDelegationModeGlobally(
+	delegationMode: GlobalDelegationMode,
+): void {
+	writeGlobalSettings({ ...readGlobalSettings(), delegationMode });
 }
 
 export function readToolAutoApproveGlobally(): boolean | undefined {

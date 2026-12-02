@@ -10,6 +10,7 @@ import {
 	readCloudModelIdGlobally,
 	readCompactionModeGlobally,
 	readCompactionStrategyGlobally,
+	readDelegationModeGlobally,
 	readGlobalSettings,
 	readPlanActModeGlobally,
 	readToolAutoApproveGlobally,
@@ -18,6 +19,7 @@ import {
 	setCloudModelIdGlobally,
 	setCompactionModeGlobally,
 	setCompactionStrategyGlobally,
+	setDelegationModeGlobally,
 	setDisabledAgentPlugin,
 	setDisabledPlugin,
 	setDisabledTools,
@@ -321,6 +323,90 @@ describe("global-settings", () => {
 				autoUpdateEnabled: true,
 				planActMode: "act",
 				telemetryOptOut: false,
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("defaults the delegation mode to off and round-trips set values", async () => {
+		const root = await mkdtemp(join(tmpdir(), "core-global-settings-"));
+		try {
+			const settingsPath = join(root, "global-settings.json");
+			process.env.CLINE_GLOBAL_SETTINGS_PATH = settingsPath;
+
+			// Key absent (and no file at all) reads as the "off" default.
+			expect(readDelegationModeGlobally()).toBe("off");
+
+			setDelegationModeGlobally("always");
+			expect(readDelegationModeGlobally()).toBe("always");
+			expect(JSON.parse(await readFile(settingsPath, "utf8"))).toEqual({
+				autoUpdateEnabled: true,
+				delegationMode: "always",
+				telemetryOptOut: false,
+			});
+
+			setDelegationModeGlobally("auto");
+			expect(readDelegationModeGlobally()).toBe("auto");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("falls back to off when the persisted delegation mode is invalid", async () => {
+		const root = await mkdtemp(join(tmpdir(), "core-global-settings-"));
+		try {
+			const settingsPath = join(root, "global-settings.json");
+			process.env.CLINE_GLOBAL_SETTINGS_PATH = settingsPath;
+
+			// Schema-level: an invalid value is dropped instead of failing parse.
+			expect(
+				GlobalSettingsSchema.parse({
+					delegationMode: "sometimes",
+					telemetryOptOut: true,
+				}),
+			).toEqual({
+				autoUpdateEnabled: true,
+				telemetryOptOut: true,
+			});
+
+			// File-level: a corrupted value in the JSON file reads as "off".
+			await writeFile(
+				settingsPath,
+				JSON.stringify({
+					delegationMode: "sometimes",
+					telemetryOptOut: true,
+				}),
+			);
+			expect(readDelegationModeGlobally()).toBe("off");
+			expect(readGlobalSettings()).toEqual({
+				autoUpdateEnabled: true,
+				telemetryOptOut: true,
+			});
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("preserves other settings when the delegation mode is changed", async () => {
+		const root = await mkdtemp(join(tmpdir(), "core-global-settings-"));
+		try {
+			const settingsPath = join(root, "global-settings.json");
+			process.env.CLINE_GLOBAL_SETTINGS_PATH = settingsPath;
+
+			writeGlobalSettings({
+				disabledTools: ["editor"],
+				planActMode: "plan",
+				telemetryOptOut: true,
+			});
+			setDelegationModeGlobally("auto");
+
+			expect(readGlobalSettings()).toEqual({
+				autoUpdateEnabled: true,
+				delegationMode: "auto",
+				disabledTools: ["editor"],
+				planActMode: "plan",
+				telemetryOptOut: true,
 			});
 		} finally {
 			await rm(root, { recursive: true, force: true });

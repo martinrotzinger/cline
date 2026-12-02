@@ -616,6 +616,7 @@ export {
 export type {
 	GlobalCompactionMode,
 	GlobalCompactionStrategy,
+	GlobalDelegationMode,
 	GlobalPlanActMode,
 	GlobalSettings,
 } from "./services/global-settings";
@@ -633,6 +634,7 @@ export {
 	readCloudModelIdGlobally,
 	readCompactionModeGlobally,
 	readCompactionStrategyGlobally,
+	readDelegationModeGlobally,
 	readGlobalSettings,
 	readPlanActModeGlobally,
 	readToolAutoApproveGlobally,
@@ -645,6 +647,7 @@ export {
 	setCloudModelIdGlobally,
 	setCompactionModeGlobally,
 	setCompactionStrategyGlobally,
+	setDelegationModeGlobally,
 	setDisabledAgentPlugin,
 	setDisabledPlugin,
 	setDisabledTools,
