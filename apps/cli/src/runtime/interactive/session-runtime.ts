@@ -18,6 +18,7 @@ import {
 	SessionSource,
 	type SubAgentInfo,
 	type SubAgentsMemorySnapshot,
+	type SubAgentsSpawnResult,
 	type TeamEvent,
 	type ToolApprovalRequest,
 	type ToolApprovalResult,
@@ -1262,6 +1263,36 @@ export function createInteractiveSessionRuntime(input: {
 		}
 	};
 
+	/**
+	 * Orchestration-level worker start (M4 delegation): runs the session's
+	 * own spawn pipeline (M3.3 context preparation → isolated worker →
+	 * result envelope) without a model tool call, via the local runtime
+	 * host's `subAgents.spawn`. Degrades to `unavailable` on hub backends or
+	 * when the session is gone — callers fall back to a direct main-agent
+	 * turn. The result envelope passes through untruncated.
+	 */
+	const spawnDelegatedWorker = async (input: {
+		task: string;
+		systemPrompt?: string;
+		signal?: AbortSignal;
+	}): Promise<SubAgentsSpawnResult> => {
+		const manager = sessionManager;
+		const sessionId = activeSessionId;
+		if (!manager || !sessionId) {
+			return { spawned: false, reason: "unavailable" };
+		}
+		try {
+			return (
+				(await manager.subAgents.spawn?.({ sessionId, ...input })) ?? {
+					spawned: false,
+					reason: "unavailable",
+				}
+			);
+		} catch (error) {
+			return { spawned: false, reason: "failed", error };
+		}
+	};
+
 	const abortSubAgent = async (
 		subAgentId: string,
 	): Promise<{ aborted: boolean }> => {
@@ -1311,6 +1342,7 @@ export function createInteractiveSessionRuntime(input: {
 		readSubAgentConversation,
 		readSubAgentMemory,
 		sendToSubAgent,
+		spawnDelegatedWorker,
 		abortSubAgent,
 	};
 }

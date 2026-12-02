@@ -50,6 +50,8 @@ import {
 	setActiveRuntimeAbort,
 	setActiveRuntimeCleanup,
 } from "./active-runtime";
+import { createDelegationTurnComposer } from "./delegation/orchestrator";
+import { abortActiveDelegationPipeline } from "./delegation/worker-pipeline";
 import { createInteractiveApprovalController } from "./interactive/approvals";
 import { runInteractiveChatCommand } from "./interactive/chat-command-runner";
 import {
@@ -317,6 +319,19 @@ export async function runInteractive(
 			for (const listener of activeSessionListeners) listener();
 		},
 	});
+	// M4 delegation: per-turn routing of fresh root-session submissions
+	// (off/auto/always). The composer reads the persisted delegation mode on
+	// every turn; "off" (the default) leaves the turn path byte-identical.
+	const delegationComposer = createDelegationTurnComposer({
+		logger: config.logger,
+		sessionRuntime: {
+			getActiveSessionId: sessionRuntime.getActiveSessionId,
+			listSubAgents: sessionRuntime.listSubAgents,
+			spawnDelegatedWorker: sessionRuntime.spawnDelegatedWorker,
+			sendToSubAgent: sessionRuntime.sendToSubAgent,
+			readSubAgentConversation: sessionRuntime.readSubAgentConversation,
+		},
+	});
 	const configDataLoader = createInteractiveConfigDataLoader({
 		config,
 		userInstructionService,
@@ -373,6 +388,10 @@ export async function runInteractive(
 
 	const handleSigint = () => {
 		if (isRunning) {
+			// An orchestration delegation pipeline (worker between turns) is
+			// not covered by abortAll — abort it first; a press during a live
+			// main-agent turn keeps the existing abortAll behavior.
+			abortActiveDelegationPipeline();
 			if (sessionRuntime.abortAll()) {
 				return;
 			}
@@ -386,6 +405,7 @@ export async function runInteractive(
 	};
 	const handleSigterm = () => {
 		if (isRunning) {
+			abortActiveDelegationPipeline();
 			sessionRuntime.abortAll();
 			return;
 		}
@@ -648,9 +668,31 @@ export async function runInteractive(
 				// the model sees exactly when the rules changed, instead of only
 				// inferring it from the user_input mode attribute flipping.
 				const switchNotice = modeSwitchNotice.consume();
-				const noticedUserInput = switchNotice
+				const baseUserInput = switchNotice
 					? `${formatModeSwitchNotice(switchNotice.from, switchNotice.to)}\n${userInput}`
 					: userInput;
+				// M4 delegation: route fresh root-session submissions through
+				// the persisted delegation mode. "off" (default) returns
+				// "unchanged" and the turn proceeds exactly as before; queue/
+				// steer deliveries and structural traffic are never rerouted.
+				const delegationPlan = await delegationComposer.compose({
+					userText: baseUserInput,
+					delivery,
+					hasImageAttachments: mergedUserImages.length > 0,
+					onStatus: onCommandOutput,
+				});
+				if (delegationPlan.kind === "aborted") {
+					return {
+						usage: { inputTokens: 0, outputTokens: 0 },
+						iterations: 0,
+						finishReason: "aborted",
+						commandOutput,
+					};
+				}
+				const noticedUserInput =
+					delegationPlan.kind === "prompt"
+						? delegationPlan.prompt
+						: baseUserInput;
 
 				const applyPendingModeChange = async (): Promise<
 					AppliedModeChange | undefined
@@ -763,6 +805,9 @@ export async function runInteractive(
 			};
 		},
 		onAbort: () => {
+			// An orchestration-level delegation pipeline runs between turns, so
+			// abort it explicitly alongside the session's own abort path.
+			delegationComposer.abort();
 			return sessionRuntime.abortAll();
 		},
 		onExit: () => {
