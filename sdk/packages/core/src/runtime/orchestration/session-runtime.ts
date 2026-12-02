@@ -28,6 +28,10 @@ import type {
 	SubAgentStartContext,
 	TeamEvent,
 } from "../../extensions/tools/team";
+import type {
+	SpawnAgentInput,
+	SpawnAgentOutput,
+} from "../../extensions/tools/team/spawn-agent-tool";
 import type { WorkspaceManager } from "../../services/workspace/workspace-manager";
 import type { CoreSessionConfig } from "../../types/config";
 
@@ -57,6 +61,15 @@ export interface BuiltRuntime {
 	completionPolicy?: AgentConfig["completionPolicy"];
 	registerLeadAgent?: (agent: LeadAgentHandle) => void;
 	mcpApps?: McpAppsRuntime;
+	/**
+	 * The session's spawn pipeline (M3.3: context preparation → worker →
+	 * result envelope), present whenever the host provided a spawn-tool
+	 * factory — even when the model-facing spawn_agent tool is not
+	 * registered (e.g. yolo). Lets orchestration-level callers (M4 CLI
+	 * delegation modes) start workers through the exact same path the model
+	 * tool uses, without the model choosing to.
+	 */
+	spawnTool?: AgentTool<SpawnAgentInput, SpawnAgentOutput>;
 	shutdown: (reason: string) => Promise<void> | void;
 }
 

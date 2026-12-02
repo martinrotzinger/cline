@@ -11,6 +11,7 @@ import type {
 	McpResourceReadResult,
 	McpToolCallResult,
 } from "../../extensions/mcp";
+import type { SpawnAgentOutput } from "../../extensions/tools/team/spawn-agent-tool";
 import type { HookEventPayload } from "../../hooks";
 import type { CheckpointEntry } from "../../hooks/checkpoint-hooks";
 import type { ProviderSettings } from "../../services/llms/provider-settings";
@@ -411,6 +412,34 @@ export interface SubAgentsAbortResult {
 	aborted: boolean;
 }
 
+/**
+ * Orchestration-level worker start (M4 delegation): runs the session's
+ * spawn pipeline (context preparation → worker → result envelope) without a
+ * model tool call. Optional — hosts without a spawn pipeline omit it and
+ * callers degrade to a normal main-agent turn.
+ */
+export interface SubAgentsSpawnInput {
+	sessionId: string;
+	/** Verbatim delegated task text (never truncated by the host). */
+	task: string;
+	/** Worker system prompt; the host supplies its default when omitted. */
+	systemPrompt?: string;
+	/** Cancellation for the orchestrated run; aborting cancels the worker. */
+	signal?: AbortSignal;
+}
+
+export type SubAgentsSpawnResult =
+	| {
+			spawned: true;
+			output: SpawnAgentOutput;
+	  }
+	| {
+			spawned: false;
+			/** unavailable: no spawn pipeline (e.g. hub backend). failed: run error. */
+			reason: "unavailable" | "failed";
+			error?: unknown;
+	  };
+
 export interface SubAgentsServiceApi {
 	/** All subagents of the session that still have a live control handle. */
 	list(input: { sessionId: string }): Promise<SubAgentInfo[]>;
@@ -435,6 +464,14 @@ export interface SubAgentsServiceApi {
 	 * resolvable). Read-only; never mutates the store.
 	 */
 	readMemory(input: SubAgentsReadInput): Promise<SubAgentsMemorySnapshot>;
+	/**
+	 * Start a delegated worker through the session's own spawn pipeline
+	 * (M3.3 context preparation + worker + result envelope) without a model
+	 * tool call — the orchestration-level entry used by the CLI delegation
+	 * modes. Optional: hosts without a local spawn pipeline (e.g. hub
+	 * backends) omit it and callers fall back to a normal main-agent turn.
+	 */
+	spawn?(input: SubAgentsSpawnInput): Promise<SubAgentsSpawnResult>;
 }
 
 export interface SubAgentsMemorySnapshot {

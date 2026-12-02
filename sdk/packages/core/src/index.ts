@@ -532,6 +532,8 @@ export type {
 	SubAgentsSendInput,
 	SubAgentsSendResult,
 	SubAgentsServiceApi,
+	SubAgentsSpawnInput,
+	SubAgentsSpawnResult,
 } from "./runtime/host/runtime-host";
 export {
 	isSessionNotFoundError,

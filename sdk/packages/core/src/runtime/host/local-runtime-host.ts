@@ -46,6 +46,7 @@ import {
 } from "../../extensions/tools";
 import { cleanupStaleDetachedCommandLogs } from "../../extensions/tools/executors/bash";
 import type { TeamEvent } from "../../extensions/tools/team";
+import type { SubAgentControl } from "../../extensions/tools/team/delegated-agent";
 import type { HookEventPayload } from "../../hooks";
 import { buildTelemetryAgentIdentity } from "../../services/agent-events";
 import { resolveWorkspacePath } from "../../services/config";
@@ -95,11 +96,11 @@ import {
 	readSessionHistoryOriginMetadata,
 	withSessionHistoryOriginMetadata,
 } from "../../session/history-origin";
-import { makeSubSessionId } from "../../session/models/session-graph";
 import {
 	projectSessionCompactionState,
 	type SessionCompactionState,
 } from "../../session/models/session-compaction";
+import { makeSubSessionId } from "../../session/models/session-graph";
 import {
 	type SessionManifest,
 	SessionManifestSchema,
@@ -153,7 +154,6 @@ import {
 	createSessionSubAgentLifecycleCallbacks,
 	type SubAgentStartTracker,
 } from "./local/spawn-tool";
-import type { SubAgentControl } from "../../extensions/tools/team/delegated-agent";
 import { loadUserFileContent } from "./local/user-files";
 import type {
 	ListSessionsOptions,
@@ -165,15 +165,17 @@ import type {
 	RuntimeHostSubscribeOptions,
 	SendSessionInput,
 	SessionAccumulatedUsage,
-	SubAgentInfo,
-	SubAgentsAbortInput,
-	SubAgentsSendInput,
-	SubAgentsServiceApi,
-	SubAgentsReadInput,
 	SessionConnectionUpdate,
 	SessionUsageSummary,
 	StartSessionInput,
 	StartSessionResult,
+	SubAgentInfo,
+	SubAgentsAbortInput,
+	SubAgentsReadInput,
+	SubAgentsSendInput,
+	SubAgentsServiceApi,
+	SubAgentsSpawnInput,
+	SubAgentsSpawnResult,
 } from "./runtime-host";
 import { SessionNotFoundError } from "./runtime-host";
 import {
@@ -301,6 +303,15 @@ function isSessionDirectedPluginEvent(name: string): boolean {
 		name === "pending_prompt"
 	);
 }
+
+/**
+ * System prompt for orchestration-started workers (M4 delegation): a fresh
+ * worker spawned by the CLI delegation orchestrator rather than by the model
+ * choosing spawn_agent. Task-scoped like the model-driven variant; the
+ * worker reports back instead of addressing the user.
+ */
+const ORCHESTRATED_WORKER_SYSTEM_PROMPT =
+	"You are an isolated worker agent executing one delegated task. Complete the task end-to-end with your own tools and context; never ask the parent or the user questions. Finish with a complete, self-contained report of what you did, found, and changed, so the parent agent can compose the user-facing answer from it alone.";
 
 export class LocalRuntimeHost implements RuntimeHost {
 	public readonly runtimeAddress = undefined;
@@ -498,10 +509,7 @@ export class LocalRuntimeHost implements RuntimeHost {
 				);
 				return persisted ?? [];
 			},
-			readMemory: async ({
-				sessionId,
-				subAgentId,
-			}: SubAgentsReadInput) => {
+			readMemory: async ({ sessionId, subAgentId }: SubAgentsReadInput) => {
 				// Read-only snapshot of the session's persistent memory. Never
 				// mutates the store; secrets storage is not reachable from here.
 				const session = this.sessions.get(sessionId);
@@ -538,6 +546,46 @@ export class LocalRuntimeHost implements RuntimeHost {
 					// Package inspection is best-effort.
 				}
 				return { topicIndex, activeContext, packageRefs, packageJson };
+			},
+			spawn: async ({
+				sessionId,
+				task,
+				systemPrompt,
+				signal,
+			}: SubAgentsSpawnInput): Promise<SubAgentsSpawnResult> => {
+				const session = this.sessions.get(sessionId);
+				const spawnTool = session?.runtime.spawnTool;
+				if (!session || !spawnTool) {
+					return { spawned: false, reason: "unavailable" };
+				}
+				try {
+					// The orchestration entry runs BEFORE the parent's first
+					// send of a fresh session, so the root row may not exist
+					// yet. The subagent lifecycle callbacks silently skip their
+					// persistence when the root row is missing
+					// (upsertSubagentSession bails on `!root`), which would
+					// lose the delegated worker's session row and transcript.
+					// Materialize the root row first so orchestration-spawned
+					// workers are registered exactly like model-driven ones.
+					await this.ensureSessionPersisted(session);
+					const output = await spawnTool.execute(
+						{
+							systemPrompt:
+								systemPrompt?.trim() || ORCHESTRATED_WORKER_SYSTEM_PROMPT,
+							task,
+						},
+						{
+							sessionId,
+							agentId: session.agent.getAgentId(),
+							conversationId: session.agent.getConversationId() ?? undefined,
+							iteration: 0,
+							signal,
+						},
+					);
+					return { spawned: true, output };
+				} catch (error) {
+					return { spawned: false, reason: "failed", error };
+				}
 			},
 		};
 		this.eventBridge = new AgentEventBridge({

@@ -50,6 +50,10 @@ import {
 import type { ConfiguredAgentConfig } from "../../extensions/tools/team/configured-agent-config";
 import { loadConfiguredAgentConfigs } from "../../extensions/tools/team/configured-agent-config";
 import { createConfiguredAgentTools } from "../../extensions/tools/team/configured-agent-tool";
+import type {
+	SpawnAgentInput,
+	SpawnAgentOutput,
+} from "../../extensions/tools/team/spawn-agent-tool";
 import { createUxVerifierTool } from "../../extensions/tools/team/ux-verification";
 import {
 	filterDisabledTools,
@@ -835,7 +839,10 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 			return teamRuntime;
 		};
 
-		if (normalized.enableSpawnAgent && createSpawnTool) {
+		let orchestrationSpawnTool:
+			| AgentTool<SpawnAgentInput, SpawnAgentOutput>
+			| undefined;
+		if (createSpawnTool) {
 			const spawnTool = createSpawnTool();
 			const delegate: AgentTool = {
 				...spawnTool,
@@ -844,13 +851,23 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 					return spawnTool.execute(spawnInput, context);
 				},
 			};
-			tools.push(delegate);
-			if (
-				normalized.enableTools &&
-				filterAvailableTools([delegate], effectiveToolPolicies).length > 0
-			) {
-				tools.push(createUxVerifierTool(delegate));
+			if (normalized.enableSpawnAgent) {
+				tools.push(delegate);
+				if (
+					normalized.enableTools &&
+					filterAvailableTools([delegate], effectiveToolPolicies).length > 0
+				) {
+					tools.push(createUxVerifierTool(delegate));
+				}
 			}
+			// The pipeline handle exists regardless of the model-facing
+			// registration: orchestration-level delegation (M4 CLI modes) runs
+			// the same spawn path directly and does not depend on the tool
+			// being offered to the model (e.g. yolo presets).
+			orchestrationSpawnTool = delegate as AgentTool<
+				SpawnAgentInput,
+				SpawnAgentOutput
+			>;
 		}
 
 		if (normalized.enableAgentTeams) {
@@ -916,6 +933,7 @@ export class DefaultRuntimeBuilder implements RuntimeBuilder {
 			delegatedAgentConfigProvider:
 				this.teamRuntimeEntries.get(registryKey)
 					?.delegatedAgentConfigProvider ?? delegatedAgentConfigProvider,
+			spawnTool: orchestrationSpawnTool,
 			extensions: runtimeExtensions,
 			completionPolicy,
 			mcpApps,

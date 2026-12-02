@@ -114,6 +114,13 @@ export function createClineCoreSubAgentsApi(
 		readMemory(input) {
 			return getService().readMemory(input);
 		},
+		spawn(input) {
+			const spawn = getService().spawn;
+			if (!spawn) {
+				return Promise.resolve({ spawned: false, reason: "unavailable" });
+			}
+			return spawn(input);
+		},
 	};
 }
 
