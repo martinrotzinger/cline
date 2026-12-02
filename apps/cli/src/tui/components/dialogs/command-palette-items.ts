@@ -7,6 +7,7 @@ export type CommandPaletteAction =
 	| "mcp"
 	| "plugins"
 	| "agents"
+	| "delegation"
 	| "compact"
 	| "skills"
 	| "fork"
@@ -87,6 +88,22 @@ const ACTION_ITEMS: Array<{
 		shortcut: "Ctrl+T",
 		description: "Inspect delegated subagents and their context",
 		keywords: ["agents", "subagents", "delegation", "workers", "memory"],
+	},
+	{
+		action: "delegation",
+		label: "Delegation Mode",
+		shortcut: "Opt+D",
+		description: "Set delegation mode (off|auto|always)",
+		keywords: [
+			"delegation",
+			"delegate",
+			"subagent",
+			"worker",
+			"mode",
+			"off",
+			"auto",
+			"always",
+		],
 	},
 	{
 		action: "account",

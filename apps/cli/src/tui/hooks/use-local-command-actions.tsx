@@ -229,6 +229,13 @@ export function useLocalCommandActions(input: {
 		}
 	}, [canForkSession, dialog, onFork, refocusTextarea, session]);
 
+	const appendStatus = useCallback(
+		(text: string) => {
+			session.appendEntry({ kind: "status", text });
+		},
+		[session],
+	);
+
 	const handleSlashCommand = useCallback(
 		(command: string, invocation?: LocalSlashCommandInvocation) => {
 			const resolved = resolveSlashCommand(slashCommandRegistry, command);
@@ -239,6 +246,7 @@ export function useLocalCommandActions(input: {
 				name: resolved.name,
 				isRunning: session.isRunning,
 				invocation,
+				appendStatus,
 				openAccount,
 				openConfig,
 				openMcpManager,
@@ -256,6 +264,7 @@ export function useLocalCommandActions(input: {
 			});
 		},
 		[
+			appendStatus,
 			onClearConversation,
 			onExit,
 			onUndo,

@@ -26,6 +26,7 @@ export type LocalSlashCommandName =
 	| "history"
 	| "resume"
 	| "agents"
+	| "delegation"
 	| "quit"
 	| "help";
 
@@ -115,6 +116,10 @@ const TUI_LOCAL_COMMANDS: Array<{
 		description: "View subagents (live delegation inspect)",
 	},
 	{
+		name: "delegation",
+		description: "Set delegation mode (off|auto|always)",
+	},
+	{
 		name: "help",
 		description: "Show help",
 	},
@@ -140,6 +145,7 @@ const SYSTEM_COMMAND_ORDER = [
 	"history",
 	"resume",
 	"agents",
+	"delegation",
 	"help",
 	"quit",
 ] satisfies ReadonlyArray<LocalSlashCommandName | "team">;

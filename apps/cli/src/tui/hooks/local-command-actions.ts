@@ -1,9 +1,15 @@
+import {
+	type GlobalDelegationMode,
+	readDelegationModeGlobally,
+	setDelegationModeGlobally,
+} from "@cline/core";
 import type { LocalSlashCommandInvocation } from "../utils/skill-command-input";
 import type { OpenConfigOptions } from "./use-config-panel";
 
 export interface LocalSlashCommandActionInput {
 	name: string;
 	isRunning: boolean;
+	appendStatus: (text: string) => void;
 	openAccount: () => void;
 	openConfig: (options?: OpenConfigOptions) => void;
 	openMcpManager: () => Promise<boolean>;
@@ -19,6 +25,43 @@ export interface LocalSlashCommandActionInput {
 	openHistory: () => void;
 	openSubagents: () => void;
 	exitCline: () => void;
+}
+
+const DELEGATION_USAGE = "Usage: /delegation [off|auto|always]";
+
+/**
+ * Pulls the argument following the `/delegation` token out of the raw
+ * invocation text (e.g. "/delegation always"). Returns undefined when the
+ * command was invoked without an argument (typed bare or picked from the
+ * palette, which passes no invocation).
+ */
+function extractDelegationArg(text: string | undefined): string | undefined {
+	if (!text) return undefined;
+	const tokens = text.trim().split(/\s+/);
+	const index = tokens.findIndex(
+		(token) => token.replace(/^\/+/, "").toLowerCase() === "delegation",
+	);
+	if (index < 0) return undefined;
+	return tokens[index + 1];
+}
+
+/**
+ * Mirrors the /yolo `parseBooleanValue` control-flow shape (trim/lowercase,
+ * anything unrecognized comes back undefined) for the tri-state delegation
+ * mode, which a boolean parser cannot express.
+ */
+function parseDelegationMode(
+	value: string | undefined,
+): GlobalDelegationMode | undefined {
+	const normalized = value?.trim().toLowerCase();
+	if (
+		normalized === "off" ||
+		normalized === "auto" ||
+		normalized === "always"
+	) {
+		return normalized;
+	}
+	return undefined;
 }
 
 export function runLocalSlashCommandAction(
@@ -81,6 +124,20 @@ export function runLocalSlashCommandAction(
 	}
 	if (normalized === "agents") {
 		input.openSubagents();
+		return true;
+	}
+	if (normalized === "delegation") {
+		const arg = extractDelegationArg(input.invocation?.text);
+		const mode = parseDelegationMode(arg);
+		if (mode !== undefined) {
+			setDelegationModeGlobally(mode);
+			input.appendStatus(`delegation=${mode}`);
+			return true;
+		}
+		if (arg === undefined) {
+			input.appendStatus(`delegation=${readDelegationModeGlobally()}`);
+		}
+		input.appendStatus(DELEGATION_USAGE);
 		return true;
 	}
 	if (normalized === "quit") {

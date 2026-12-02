@@ -187,6 +187,12 @@ const HELP_ROWS: HelpRow[] = [
 		key: "/undo",
 		desc: "Restore to a previous checkpoint",
 	},
+	{
+		kind: "entry",
+		id: "c-delegation",
+		key: "/delegation",
+		desc: "Set delegation mode (off|auto|always)",
+	},
 	{ kind: "entry", id: "c-quit", key: "/quit", desc: "Exit Cline" },
 	{ kind: "entry", id: "c-help", key: "/help", desc: "Show this help" },
 

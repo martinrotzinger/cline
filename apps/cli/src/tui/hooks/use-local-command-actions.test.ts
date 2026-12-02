@@ -1,4 +1,9 @@
-import { describe, expect, it, vi } from "vitest";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { readDelegationModeGlobally } from "@cline/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatCompactionStatus } from "../utils/compaction-status";
 import {
 	type LocalSlashCommandActionInput,
@@ -10,6 +15,7 @@ function makeActions(
 ): Omit<LocalSlashCommandActionInput, "name"> {
 	return {
 		isRunning: false,
+		appendStatus: vi.fn(),
 		openAccount: vi.fn(),
 		openConfig: vi.fn(),
 		openMcpManager: vi.fn(async () => false),
@@ -169,6 +175,92 @@ describe("runLocalSlashCommandAction", () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+});
+
+describe("runLocalSlashCommandAction /delegation", () => {
+	const previousGlobalSettingsPath = process.env.CLINE_GLOBAL_SETTINGS_PATH;
+
+	afterEach(() => {
+		if (previousGlobalSettingsPath === undefined) {
+			delete process.env.CLINE_GLOBAL_SETTINGS_PATH;
+		} else {
+			process.env.CLINE_GLOBAL_SETTINGS_PATH = previousGlobalSettingsPath;
+		}
+	});
+
+	async function withTempSettings<T>(
+		run: (settingsPath: string) => Promise<T>,
+	): Promise<T> {
+		const dir = await mkdtemp(join(tmpdir(), "cline-delegation-"));
+		const settingsPath = join(dir, "global-settings.json");
+		process.env.CLINE_GLOBAL_SETTINGS_PATH = settingsPath;
+		try {
+			return await run(settingsPath);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	}
+
+	it("persists a valid mode switch and echoes the new mode", async () => {
+		await withTempSettings(async (settingsPath) => {
+			const appendStatus = vi.fn();
+			const handled = runLocalSlashCommandAction({
+				name: "delegation",
+				invocation: {
+					text: "/delegation auto",
+					cursorOffset: "/delegation auto".length,
+				},
+				...makeActions({ appendStatus }),
+			});
+
+			expect(handled).toBe(true);
+			expect(readDelegationModeGlobally()).toBe("auto");
+			expect(JSON.parse(await readFile(settingsPath, "utf8"))).toMatchObject({
+				delegationMode: "auto",
+			});
+			expect(appendStatus).toHaveBeenCalledTimes(1);
+			expect(appendStatus).toHaveBeenCalledWith("delegation=auto");
+		});
+	});
+
+	it("prints the current mode and usage when invoked without an argument", async () => {
+		await withTempSettings(async () => {
+			const appendStatus = vi.fn();
+			const handled = runLocalSlashCommandAction({
+				name: "delegation",
+				...makeActions({ appendStatus }),
+			});
+
+			expect(handled).toBe(true);
+			expect(readDelegationModeGlobally()).toBe("off");
+			expect(appendStatus).toHaveBeenCalledWith("delegation=off");
+			expect(appendStatus).toHaveBeenCalledWith(
+				"Usage: /delegation [off|auto|always]",
+			);
+		});
+	});
+
+	it("rejects an invalid mode with usage and leaves the mode unchanged", async () => {
+		await withTempSettings(async (settingsPath) => {
+			const appendStatus = vi.fn();
+			const handled = runLocalSlashCommandAction({
+				name: "delegation",
+				invocation: {
+					text: "/delegation bogus",
+					cursorOffset: "/delegation bogus".length,
+				},
+				...makeActions({ appendStatus }),
+			});
+
+			expect(handled).toBe(true);
+			expect(readDelegationModeGlobally()).toBe("off");
+			expect(existsSync(settingsPath)).toBe(false);
+			expect(appendStatus).toHaveBeenCalledTimes(1);
+			expect(appendStatus).toHaveBeenCalledWith(
+				"Usage: /delegation [off|auto|always]",
+			);
+		});
 	});
 });
 
