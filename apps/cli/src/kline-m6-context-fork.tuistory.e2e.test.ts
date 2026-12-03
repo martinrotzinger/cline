@@ -440,14 +440,60 @@ async function submitPrompt(
 	text: string,
 	label: string,
 ): Promise<void> {
-	await session.type(text);
+	const typedVisible = (t: string) =>
+		compact(inputRegionOf(t)).includes(compact(text));
+	// Keystrokes can be lost right after launch, before the TUI's first
+	// stable render: type, VERIFY the text landed in the input row, and
+	// retry only while the row is still empty — a late-arriving first
+	// copy could otherwise duplicate with a retry. Without this check the
+	// "row no longer shows the text" submit test below would pass even
+	// when the text never arrived (submit vanished, nothing ran).
+	let lastTypedError: unknown;
+	let typed = false;
+	for (let attempt = 1; attempt <= 3 && !typed; attempt++) {
+		const current = normalizeScreen(await session.text({ timeout: 10_000 }));
+		if (typedVisible(current)) {
+			typed = true;
+			break;
+		}
+		const rowContent = inputRegionOf(current)
+			.replace(/─/g, "")
+			.replace(/❯/g, "")
+			.replace(/What can I do for you\?/gi, "")
+			.replace(/Ask anything\.\.\./gi, "")
+			.replace(/\s/g, "");
+		if (rowContent.length > 0) {
+			// Row already holds other content — never type on top of it.
+			typed = true;
+			break;
+		}
+		await session.type(text);
+		try {
+			await waitForScreen(
+				session,
+				typedVisible,
+				8_000,
+				`${label}-typed-${attempt}`,
+			);
+			typed = true;
+		} catch (error) {
+			lastTypedError = error;
+		}
+	}
+	if (!typed) {
+		throw new Error(
+			`[${label}] prompt never became visible in the input row: ${String(
+				lastTypedError,
+			)}`,
+		);
+	}
 	let lastError: unknown;
 	for (let attempt = 1; attempt <= 3; attempt++) {
 		await session.press("enter");
 		try {
 			await waitForScreen(
 				session,
-				(t) => !compact(inputRegionOf(t)).includes(compact(text)),
+				(t) => !typedVisible(t),
 				8_000,
 				`${label}-submit-${attempt}`,
 			);
@@ -554,14 +600,16 @@ for (const backendMode of ["local", "hub"] as const) {
 			const s = session;
 			expect(s).toBeTruthy();
 			await submitPrompt(s as Session, "/context-strategy", "strategy");
+			// appendStatus renders into the status line, NOT the input region
+			// framed by the separators — match the whole screen.
 			const screen = await waitForScreen(
 				s as Session,
-				(t) => /fork/i.test(inputRegionOf(t)),
+				(t) => /context-strategy=fork/i.test(t),
 				UI_TIMEOUT_MS,
 				"strategy-default",
 			);
 			saveEvidence(p, "strategy-default.txt", screen);
-			expect(compact(inputRegionOf(screen).toLowerCase())).toContain("fork");
+			expect(screen.toLowerCase()).toContain("context-strategy=fork");
 		}, 60_000);
 
 		it(
@@ -577,6 +625,33 @@ for (const backendMode of ["local", "hub"] as const) {
 				await submitPrompt(s, FORK_TASK, "fork-task");
 				const taskScreen = await waitForIdle(s);
 				saveEvidence(p, "after-fork-task.txt", taskScreen);
+				// Race-free proof of §2: the WORKER's own persisted transcript
+				// must contain the parent-only secret (forked seed). The proof
+				// file alone is not sufficient — the main agent (which does
+				// have the secret) may rewrite FORK-FAILED afterwards, which
+				// would turn a failed fork into a false pass.
+				const transcripts = readdirSync(p.sessionsDir, { recursive: true })
+					.map((entry) => String(entry))
+					.filter((entry) => /agent_[^/]+\.messages\.json$/.test(entry))
+					.map((entry) => path.join(p.sessionsDir, entry));
+				expect(
+					transcripts.length,
+					"no persisted worker transcript found — no worker ran",
+				).toBeGreaterThan(0);
+				const workerRaw = transcripts
+					.map((file) => readFileSync(file, "utf8"))
+					.join("\n");
+				saveEvidence(
+					p,
+					"worker-transcript-proof.txt",
+					`files=${transcripts.length} containsSecret=${compact(
+						workerRaw,
+					).includes(compact(SECRET_SENTENCE))}`,
+				);
+				expect(
+					compact(workerRaw),
+					"worker transcript does not contain the parent-only secret — the fork seed did not arrive",
+				).toContain(compact(SECRET_SENTENCE));
 				const proof = await waitForCondition(
 					() => {
 						const file = path.join(p.project, PROOF_FILE);
@@ -589,8 +664,8 @@ for (const backendMode of ["local", "hub"] as const) {
 				saveEvidence(p, "proof-file.txt", proof);
 				expect(
 					compact(proof),
-					`worker did not see the parent-only secret — fork failed or task leaked:\n${proof}`,
-				).toContain(compact(SECRET_SENTENCE));
+					`proof file missing or empty:\n${proof}`,
+				).not.toBe("");
 			},
 			20 * 60_000,
 		);
