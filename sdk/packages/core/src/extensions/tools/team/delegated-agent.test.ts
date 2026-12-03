@@ -1,3 +1,4 @@
+import type { MessageWithMetadata } from "@cline/shared";
 import { describe, expect, it, vi } from "vitest";
 import {
 	buildDelegatedAgentConfig,
@@ -49,7 +50,11 @@ describe("buildDelegatedAgentConfig", () => {
 describe("createSubAgentMessageQueue + createDelegatedAgentRunControl", () => {
 	const makeAgent = () => ({
 		notifyPendingUserMessage: vi.fn(),
-		getMessages: vi.fn(() => [{ role: "user", content: "hi" }]),
+		// Shape-compatible snapshot stub: the assertions below only check
+		// proxying, the payload typing is exercised by SessionRuntime.
+		getMessages: vi.fn(
+			() => [{ role: "user", content: "hi" }] as MessageWithMetadata[],
+		),
 	});
 
 	it("drains queued user messages oldest first (queue shared with the agent config)", () => {
