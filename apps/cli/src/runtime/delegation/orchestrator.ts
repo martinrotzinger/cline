@@ -63,6 +63,12 @@ function buildDelegatedExecutionPrompt(input: {
 	userText: string;
 	workerText: string;
 	packageId?: string;
+	/** M6 context-strategy provenance (requested/used/warnings). */
+	contextStrategy?: {
+		requested?: string;
+		used?: string;
+		warnings?: string[];
+	};
 	finishReason?: string;
 	source: "fresh-worker" | "existing-worker";
 }): string {
@@ -72,6 +78,13 @@ function buildDelegatedExecutionPrompt(input: {
 			: "an isolated worker executed the task";
 	const packageNote = input.packageId
 		? `\nContext package prepared for the worker: ${input.packageId}`
+		: "";
+	const strategyNote = input.contextStrategy
+		? `\nContext strategy: requested=${input.contextStrategy.requested ?? "?"} used=${input.contextStrategy.used ?? "?"}${
+				input.contextStrategy.warnings?.length
+					? ` warnings=[${input.contextStrategy.warnings.join(" | ")}]`
+					: ""
+			}`
 		: "";
 	const statusNote =
 		input.finishReason && input.finishReason !== "completed"
@@ -89,7 +102,7 @@ function buildDelegatedExecutionPrompt(input: {
 		input.workerText,
 		"</worker_result>",
 	].join("\n");
-	return body + packageNote + statusNote;
+	return body + packageNote + strategyNote + statusNote;
 }
 
 export function createDelegationTurnComposer(input: {
@@ -218,6 +231,7 @@ export function createDelegationTurnComposer(input: {
 							userText: turnInput.userText,
 							workerText: outcome.workerText,
 							packageId: outcome.packageId,
+							contextStrategy: outcome.contextStrategy,
 							finishReason: outcome.finishReason,
 							source: "fresh-worker",
 						}),

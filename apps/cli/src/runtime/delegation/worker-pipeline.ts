@@ -54,6 +54,18 @@ export interface DelegationSpawnOutcome {
 	workerText: string;
 	/** Context-preparation provenance (package id) when kline prepared one. */
 	packageId?: string;
+	/**
+	 * M6 context-strategy provenance for observability: which strategy was
+	 * requested, which was actually used, and any controlled-fallback
+	 * warnings (e.g. "context fork unavailable: <reason>"). Surfaced in the
+	 * [DELEGATED EXECUTION] note so strategy failures are diagnosable from
+	 * the transcript alone.
+	 */
+	contextStrategy?: {
+		requested?: string;
+		used?: string;
+		warnings?: string[];
+	};
 	finishReason: string;
 }
 
@@ -170,6 +182,9 @@ export function createCliWorkerPipeline(input: {
 			return {
 				workerText: outcome.output.text,
 				packageId: outcome.output.contextPreparation?.packageId,
+				...(outcome.output.contextStrategy
+					? { contextStrategy: outcome.output.contextStrategy }
+					: {}),
 				finishReason: outcome.output.finishReason,
 			};
 		},
