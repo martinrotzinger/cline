@@ -14,6 +14,12 @@ vi.mock("../../../runtime/orchestration/session-runtime-orchestrator", () => ({
 		getConversationId() {
 			return "child-conversation";
 		}
+		// Fork seed inspection (M6): spawn reads the parent transcript to
+		// build a context fork. Empty history keeps this test on the
+		// package-strategy path it was written for.
+		getMessages() {
+			return [];
+		}
 		subscribeEvents() {
 			return () => {};
 		}
