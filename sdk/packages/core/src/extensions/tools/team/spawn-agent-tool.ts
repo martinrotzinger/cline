@@ -13,12 +13,17 @@ import {
 	createTool,
 	type HookErrorMode,
 	type ITelemetryService,
+	type MessageWithMetadata,
 	type ToolApprovalRequest,
 	type ToolApprovalResult,
 	type ToolPolicy,
 	zodToJsonSchema,
 } from "@cline/shared";
 import { z } from "zod";
+import {
+	type GlobalContextStrategy,
+	readContextStrategyGlobally,
+} from "../../../services/global-settings";
 import type { ContextPreparationMode } from "./context-preparation";
 import {
 	createDelegatedAgent,
@@ -27,6 +32,7 @@ import {
 	type DelegatedAgentConfigProvider,
 	type SubAgentControl,
 } from "./delegated-agent";
+import { SUBAGENT_RESULT_CONTRACT } from "./subagent-prompts";
 import {
 	type BuildSubAgentResultEnvelopeInput,
 	buildSubAgentResultEnvelope,
@@ -66,6 +72,21 @@ export interface PreparedWorkerContext {
 	contextSubAgentId?: string;
 }
 
+/**
+ * Result of the context-fork step (M6): the parent's effective context at
+ * delegation time, ready to seed the worker (§2). Computed BEFORE any worker
+ * exists — when it cannot be computed, the delegation falls back to the
+ * `package` strategy (§5 class 1), never to a partial fork.
+ */
+export interface PreparedContextFork {
+	/** Deep-cloned parent context (post-compaction projection) seed. */
+	seedMessages: MessageWithMetadata[];
+	/** The parent's composed system prompt, verbatim (prefix identity). */
+	systemPrompt: string;
+	/** Provenance notes recorded on the output (e.g. projection applied). */
+	warnings: string[];
+}
+
 export interface SpawnAgentOutput {
 	/**
 	 * The parent-facing result: a JSON result envelope
@@ -87,6 +108,14 @@ export interface SpawnAgentOutput {
 		status: "completed" | "failed" | "skipped" | "disabled";
 		mode: ContextPreparationMode;
 		packageId?: string;
+		warnings: string[];
+	};
+	/** M6 context-strategy provenance for this delegation (§1/§7). */
+	contextStrategy?: {
+		/** Persisted strategy at spawn time (read per delegation). */
+		requested: GlobalContextStrategy;
+		/** Actually used; `package` after a controlled fork fallback. */
+		used: GlobalContextStrategy;
 		warnings: string[];
 	};
 }
@@ -194,6 +223,27 @@ export interface SpawnAgentToolConfig {
 		| PreparedWorkerContext
 		| undefined;
 	/**
+	 * Context-fork step (M6 §2): returns the parent's effective context for
+	 * a `fork`-strategy delegation. Returning undefined or throwing records
+	 * the reason and falls back to the `package` pipeline before any worker
+	 * action exists (§5 class 1). Only called when the persisted strategy is
+	 * `fork` — `package` skips it entirely, and a successful fork skips
+	 * `prepareContext` (§1: no mandatory preparation call at fork).
+	 */
+	prepareContextFork?: (input: {
+		task: string;
+		input: SpawnAgentInput;
+		context: AgentToolContext;
+	}) =>
+		| Promise<PreparedContextFork | undefined>
+		| PreparedContextFork
+		| undefined;
+	/**
+	 * Strategy resolver read per spawn (M6 §7). Defaults to the persisted
+	 * global setting; injectable for tests.
+	 */
+	contextStrategy?: () => GlobalContextStrategy;
+	/**
 	 * Called once per spawned subagent (workers and, via the preparation
 	 * step, context agents) with its live control handle (M3.2). The host
 	 * keeps it in a registry so user messages and cancellation can be
@@ -203,6 +253,25 @@ export interface SpawnAgentToolConfig {
 	onSubAgentControl?: (control: SubAgentControl) => void;
 	/** Called when a previously registered subagent control has finished. */
 	onSubAgentControlClosed?: (subAgentId: string) => void;
+}
+
+/**
+ * Assemble the fork worker's first task message (M6 §2/§4). The worker's
+ * system prompt is the parent's composed prompt verbatim (cache identity),
+ * so the spawn role prompt and the result contract are carried HERE — they
+ * belong to the forked tail, never to the shared prefix. Plain text
+ * concatenation: no additional LLM summarization step is introduced.
+ */
+function buildForkWorkerTask(input: {
+	rolePrompt: string;
+	task: string;
+}): string {
+	const rolePrompt = input.rolePrompt.trim();
+	const task = input.task.trim();
+	const body = [rolePrompt, task]
+		.filter((part) => part.length > 0)
+		.join("\n\n");
+	return `${body}${SUBAGENT_RESULT_CONTRACT}`;
 }
 
 /**
@@ -223,11 +292,41 @@ export function createSpawnAgentTool(
 		description: `Spawn a sub-agent with custom instructions for a specialized task. Waits for the sub-agent to finish and returns its result before your next step.`,
 		inputSchema: zodToJsonSchema(SpawnAgentInputSchema),
 		execute: async (input, context) => {
+			// M6 §1/§7: the context strategy is read PER delegation, so
+			// /context-strategy applies to new delegations only and stays
+			// independent of the delegation mode. `fork` computes the parent's
+			// effective context BEFORE any worker exists; if it cannot be
+			// built, the controlled fallback (§5 class 1) runs the package
+			// pipeline below — never a partial fork, never a retry.
+			const requestedStrategy =
+				config.contextStrategy?.() ?? readContextStrategyGlobally();
+			let fork: PreparedContextFork | undefined;
+			const forkWarnings: string[] = [];
+			if (requestedStrategy === "fork") {
+				let forkError: string | undefined;
+				if (config.prepareContextFork) {
+					try {
+						fork = await config.prepareContextFork({
+							task: input.task,
+							input,
+							context,
+						});
+					} catch (error) {
+						forkError = error instanceof Error ? error.message : String(error);
+					}
+				}
+				if (!fork) {
+					forkWarnings.push(
+						`context fork unavailable${forkError ? `: ${forkError}` : ""} — using the package strategy`,
+					);
+				}
+			}
 			// Context preparation (variant B) runs before the worker is created:
-			// one step per delegated task, never per tool call.
+			// one step per delegated task, never per tool call. Skipped entirely
+			// when the fork succeeded (§1: no mandatory preparation call at fork).
 			let prepared: PreparedWorkerContext | undefined;
 			let contextPreparation: SpawnAgentOutput["contextPreparation"];
-			if (config.prepareContext) {
+			if (!fork && config.prepareContext) {
 				try {
 					prepared = await config.prepareContext({
 						task: input.task,
@@ -276,6 +375,22 @@ export function createSpawnAgentTool(
 				}
 			}
 
+			// M6 §1/§2: a forked worker inherits the parent's effective context
+			// (seed + verbatim composed system prompt); ALL worker-scoped
+			// framing — role prompt and result contract — rides in the task
+			// text, after the shared cache prefix. Non-fork delegations keep
+			// the M3.1 package rendering (or the raw task) exactly as before.
+			const workerTask = fork
+				? buildForkWorkerTask({
+						rolePrompt: input.systemPrompt,
+						task: input.task,
+					})
+				: (prepared?.workerTask ?? input.task);
+			const strategyProvenance: SpawnAgentOutput["contextStrategy"] = {
+				requested: requestedStrategy,
+				used: fork ? "fork" : "package",
+				warnings: [...forkWarnings, ...(fork?.warnings ?? [])],
+			};
 			// The message queue must exist before the agent: its `drain`
 			// becomes the agent's `consumePendingUserMessage` (model-request
 			// boundary injection), while the control writes into it.
@@ -293,6 +408,12 @@ export function createSpawnAgentTool(
 				toolPolicies: config.toolPolicies,
 				requestToolApproval: config.requestToolApproval,
 				consumePendingUserMessage: messageQueue.drain,
+				...(fork
+					? {
+							initialMessages: fork.seedMessages,
+							systemPromptOverride: fork.systemPrompt,
+						}
+					: {}),
 			});
 			const subAgentId = subAgent.getAgentId();
 			const conversationId = subAgent.getConversationId();
@@ -304,7 +425,7 @@ export function createSpawnAgentTool(
 				conversationId,
 				parentAgentId,
 				role: "worker",
-				task: prepared?.workerTask ?? input.task,
+				task: workerTask,
 				abortController: agentAbortController,
 			});
 			const { control } = runControl;
@@ -327,7 +448,8 @@ export function createSpawnAgentTool(
 					...(prepared?.contextSubAgentId
 						? { contextSubAgentId: prepared.contextSubAgentId }
 						: {}),
-					workerTask: prepared?.workerTask ?? input.task,
+					workerTask,
+					contextStrategy: strategyProvenance.used,
 				});
 			} catch {
 				// Observability must never break the delegation.
@@ -347,7 +469,7 @@ export function createSpawnAgentTool(
 				}
 			}
 			try {
-				const result = await subAgent.run(prepared?.workerTask ?? input.task);
+				const result = await subAgent.run(workerTask);
 				runControl.markSettled();
 				if (config.onSubAgentControlClosed) {
 					try {
@@ -383,6 +505,7 @@ export function createSpawnAgentTool(
 					},
 					envelope,
 					contextPreparation,
+					contextStrategy: strategyProvenance,
 				};
 				if (config.onSubAgentEnd) {
 					try {

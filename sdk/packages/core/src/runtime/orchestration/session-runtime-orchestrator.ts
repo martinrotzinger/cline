@@ -415,6 +415,13 @@ export class SessionRuntime {
 	 * in `executeRun` before returning the `AgentResult`.
 	 */
 	private activeTrackerWork: Promise<void> = Promise.resolve();
+	/**
+	 * System prompt of the most recent run, after rule composition (M6
+	 * context fork). A delegating agent hands this verbatim to a forked
+	 * worker so both serialize the SAME prefix; captured at run setup,
+	 * where the tool-calling subagent can already read it.
+	 */
+	private lastRunSystemPrompt: string | undefined;
 	/** True when tracker logic has issued an abort for the active run. */
 	private trackerAbortInFlight = false;
 	/** Why the tracker stopped the run; returned as stop control from the hooks. */
@@ -523,6 +530,34 @@ export class SessionRuntime {
 
 	getConversationId(): string {
 		return this.conversation.getConversationId();
+	}
+
+	/**
+	 * The composed system prompt this agent uses for its next run (M6
+	 * context fork). Prefers the most recent run's prompt so a forked
+	 * worker reuses it byte-identically (shared cache prefix); otherwise
+	 * composes exactly like run setup would — extensions initialized
+	 * first, so rule composition matches even before the parent's first
+	 * run (the orchestrator-forced delegation entry point). Returns
+	 * undefined when composition fails → controlled fork fallback.
+	 */
+	async getEffectiveSystemPrompt(): Promise<string | undefined> {
+		if (this.lastRunSystemPrompt !== undefined) {
+			return this.lastRunSystemPrompt;
+		}
+		try {
+			await this.initializeExtensions();
+		} catch {
+			return undefined;
+		}
+		const toolNames = new Set<string>();
+		for (const tool of this.config.tools ?? []) {
+			toolNames.add(tool.name);
+		}
+		for (const tool of this.contributionRegistry.getRegisteredTools()) {
+			toolNames.add(tool.name);
+		}
+		return this.composeSystemPrompt(toolNames);
 	}
 
 	getMessages(): MessageWithMetadata[] {
@@ -994,6 +1029,7 @@ export class SessionRuntime {
 		const systemPrompt = await this.composeSystemPrompt(
 			new Set(tools.map((tool) => tool.name)),
 		);
+		this.lastRunSystemPrompt = systemPrompt;
 		// Seed initialMessages with the full prior transcript (including
 		// the user message we just appended) so multi-turn history is
 		// preserved across runs. Fixes P1 #1: prior turns were silently

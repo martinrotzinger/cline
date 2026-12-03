@@ -167,9 +167,10 @@ describe("createSpawnAgentTool", () => {
 		expect(onSubAgentEnd).toHaveBeenCalledTimes(1);
 		// The parent receives the result envelope — the complete report plus
 		// resolvable references (not a clamped excerpt).
-		const outputEnvelope = JSON.parse(
-			(output as { text: string }).text,
-		) as { summary: string; status: string };
+		const outputEnvelope = JSON.parse((output as { text: string }).text) as {
+			summary: string;
+			status: string;
+		};
 		expect(outputEnvelope).toMatchObject({
 			summary: "sub-agent result",
 			status: "incomplete", // mock finishReason "completed" is not a model finish reason
@@ -470,5 +471,232 @@ describe("createSpawnAgentTool", () => {
 				temperature: 0.3,
 			}),
 		);
+	});
+});
+
+describe("createSpawnAgentTool — M6 context strategy", () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+	});
+
+	const okRun = () => {
+		runMock.mockResolvedValue({
+			text: "worker report",
+			iterations: 1,
+			finishReason: "completed",
+			usage: { inputTokens: 5, outputTokens: 3 },
+		});
+	};
+
+	it("fork: seeds the parent context, reuses the parent system prompt, and skips context preparation", async () => {
+		const { createSpawnAgentTool } = await import("./spawn-agent-tool.js");
+		okRun();
+		const seedMessages = [
+			{ id: "u1", role: "user", content: "parent context" },
+		] as never;
+		const prepareContext = vi.fn();
+		const prepareContextFork = vi.fn().mockReturnValue({
+			seedMessages,
+			systemPrompt: "PARENT COMPOSED PROMPT",
+			warnings: ["fork: compaction projection applied to the worker seed"],
+		});
+
+		const tool = createSpawnAgentTool({
+			configProvider: createDelegatedAgentConfigProvider({
+				providerId: "anthropic",
+				modelId: "mock-model",
+			}),
+			subAgentTools: [],
+			contextStrategy: () => "fork",
+			prepareContextFork,
+			prepareContext,
+		});
+
+		const output = (await tool.execute(
+			{ systemPrompt: "You are a reviewer", task: "Review the parser" },
+			{
+				agentId: "parent-1",
+				conversationId: "conv-parent",
+				iteration: 1,
+			},
+		)) as {
+			contextStrategy?: {
+				requested: string;
+				used: string;
+				warnings: string[];
+			};
+		};
+
+		// §1: fork is attempted, and a successful fork never triggers the
+		// context-preparation pipeline.
+		expect(prepareContextFork).toHaveBeenCalledTimes(1);
+		expect(prepareContext).not.toHaveBeenCalled();
+		// §2: verbatim parent system prompt + snapshot seed → prefix identity.
+		const agentConfig = agentConstructorSpy.mock.calls[0]?.[0] as AgentConfig;
+		expect(agentConfig.systemPrompt).toBe("PARENT COMPOSED PROMPT");
+		expect(agentConfig.initialMessages).toEqual(seedMessages);
+		// §2: worker framing (role + task + result contract) rides in the task
+		// AFTER the shared prefix, never in the system prompt.
+		const workerTask = runMock.mock.calls[0]?.[0] as string;
+		expect(
+			workerTask.startsWith("You are a reviewer\n\nReview the parser"),
+		).toBe(true);
+		expect(workerTask).toContain("# Result contract");
+		expect(output.contextStrategy).toEqual({
+			requested: "fork",
+			used: "fork",
+			warnings: ["fork: compaction projection applied to the worker seed"],
+		});
+	});
+
+	it("fork failure falls back to the package pipeline before any worker action (§5 class 1)", async () => {
+		const { createSpawnAgentTool } = await import("./spawn-agent-tool.js");
+		okRun();
+		const prepareContextFork = vi.fn(() => {
+			throw new Error("projection-failed: stale sidecar");
+		});
+		const prepareContext = vi.fn().mockReturnValue({
+			workerTask: "PACKAGED TASK",
+			mode: "package",
+			warnings: ["prepared"],
+		});
+
+		const tool = createSpawnAgentTool({
+			configProvider: createDelegatedAgentConfigProvider({
+				providerId: "anthropic",
+				modelId: "mock-model",
+			}),
+			subAgentTools: [],
+			contextStrategy: () => "fork",
+			prepareContextFork,
+			prepareContext,
+		});
+
+		const output = (await tool.execute(
+			{ systemPrompt: "System", task: "Do task" },
+			{
+				agentId: "parent-1",
+				conversationId: "conv-parent",
+				iteration: 1,
+			},
+		)) as {
+			contextStrategy?: {
+				requested: string;
+				used: string;
+				warnings: string[];
+			};
+		};
+
+		// The fallback happens BEFORE the worker exists: package preparation
+		// runs, and the worker starts from an empty conversation (no seed,
+		// no system-prompt override) — never a partial fork, never a retry.
+		expect(prepareContext).toHaveBeenCalledTimes(1);
+		const agentConfig = agentConstructorSpy.mock.calls[0]?.[0] as AgentConfig;
+		expect(agentConfig.initialMessages).toBeUndefined();
+		expect(runMock).toHaveBeenCalledWith("PACKAGED TASK");
+		expect(output.contextStrategy).toEqual({
+			requested: "fork",
+			used: "package",
+			warnings: [
+				expect.stringContaining(
+					"context fork unavailable: projection-failed: stale sidecar",
+				),
+			],
+		});
+	});
+
+	it("package strategy never attempts a fork and keeps the M3.1 pipeline unchanged", async () => {
+		const { createSpawnAgentTool } = await import("./spawn-agent-tool.js");
+		okRun();
+		const prepareContextFork = vi.fn();
+		const prepareContext = vi.fn().mockReturnValue({
+			workerTask: "PACKAGED TASK",
+			mode: "package",
+			warnings: [],
+		});
+
+		const tool = createSpawnAgentTool({
+			configProvider: createDelegatedAgentConfigProvider({
+				providerId: "anthropic",
+				modelId: "mock-model",
+			}),
+			subAgentTools: [],
+			contextStrategy: () => "package",
+			prepareContextFork,
+			prepareContext,
+		});
+
+		const output = (await tool.execute(
+			{ systemPrompt: "System", task: "Do task" },
+			{
+				agentId: "parent-1",
+				conversationId: "conv-parent",
+				iteration: 1,
+			},
+		)) as {
+			contextStrategy?: {
+				requested: string;
+				used: string;
+				warnings: string[];
+			};
+		};
+
+		expect(prepareContextFork).not.toHaveBeenCalled();
+		expect(prepareContext).toHaveBeenCalledTimes(1);
+		expect(runMock).toHaveBeenCalledWith("PACKAGED TASK");
+		const agentConfig = agentConstructorSpy.mock.calls[0]?.[0] as AgentConfig;
+		expect(agentConfig.initialMessages).toBeUndefined();
+		// The package worker keeps its wrapper subagent prompt (result
+		// contract appended by buildSubAgentSystemPrompt) — fork untouched.
+		expect(agentConfig.systemPrompt).toContain("# Result contract");
+		expect(output.contextStrategy).toEqual({
+			requested: "package",
+			used: "package",
+			warnings: [],
+		});
+	});
+
+	it("reads the strategy per delegation so a change applies to new spawns only (§7)", async () => {
+		const { createSpawnAgentTool } = await import("./spawn-agent-tool.js");
+		okRun();
+		const seedMessages = [{ id: "u1", role: "user", content: "seed" }] as never;
+		let strategy: "fork" | "package" = "fork";
+		const prepareContextFork = vi.fn().mockReturnValue({
+			seedMessages,
+			systemPrompt: "PARENT COMPOSED PROMPT",
+			warnings: [],
+		});
+
+		const tool = createSpawnAgentTool({
+			configProvider: createDelegatedAgentConfigProvider({
+				providerId: "anthropic",
+				modelId: "mock-model",
+			}),
+			subAgentTools: [],
+			contextStrategy: () => strategy,
+			prepareContextFork,
+		});
+
+		await tool.execute(
+			{ systemPrompt: "System", task: "First task" },
+			{ agentId: "parent-1", conversationId: "conv", iteration: 1 },
+		);
+		const firstConfig = agentConstructorSpy.mock.calls[0]?.[0] as AgentConfig;
+		expect(firstConfig.initialMessages).toEqual(seedMessages);
+
+		// The user runs `/context-strategy package`: the NEXT spawn reads the
+		// new value; the already-created worker above is never reconfigured.
+		strategy = "package";
+		await tool.execute(
+			{ systemPrompt: "System", task: "Second task" },
+			{ agentId: "parent-1", conversationId: "conv", iteration: 2 },
+		);
+		const secondConfig = agentConstructorSpy.mock.calls[1]?.[0] as AgentConfig;
+		expect(secondConfig.initialMessages).toBeUndefined();
+		expect(runMock).toHaveBeenNthCalledWith(
+			1,
+			expect.stringContaining("First task"),
+		);
+		expect(runMock).toHaveBeenNthCalledWith(2, "Second task");
 	});
 });

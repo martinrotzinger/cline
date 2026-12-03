@@ -91,6 +91,23 @@ export interface BuildDelegatedAgentConfigOptions {
 	 * messaging (M3.2); the queue lives with the spawn control, not here.
 	 */
 	consumePendingUserMessage?: () => string | undefined;
+	/**
+	 * Context-fork seed (M6): the parent agent's effective messages at
+	 * delegation time, deep-cloned by the caller. Seeded into this agent's
+	 * conversation store as a snapshot; the delegated task is appended as
+	 * the first NEW message after the shared prefix. Absent for the
+	 * package/self-retrieval strategies, which start from an empty
+	 * conversation.
+	 */
+	initialMessages?: AgentConfig["initialMessages"];
+	/**
+	 * Use this system prompt verbatim instead of wrapping the spawn prompt
+	 * in a subagent prompt (M6 context fork): the worker inherits the
+	 * parent's composed prompt so parent and worker serialize the same
+	 * prefix. Worker-scoped framing (result contract) then rides in the
+	 * task text, after the shared prefix.
+	 */
+	systemPromptOverride?: string;
 }
 
 export function createDelegatedAgentConfigProvider(
@@ -128,10 +145,15 @@ export function buildDelegatedAgentConfig(
 	options: BuildDelegatedAgentConfigOptions,
 ): AgentConfig & { role?: string } {
 	const runtimeConfig = options.configProvider.getRuntimeConfig();
+	// M6 context fork: a forked worker keeps the parent's composed system
+	// prompt verbatim (prefix identity). Otherwise the spawn prompt is
+	// wrapped in the subagent wrapper prompt as before (package strategy).
 	const systemPrompt =
-		options.kind === "teammate"
-			? buildTeammateSystemPrompt(options.prompt, runtimeConfig)
-			: buildSubAgentSystemPrompt(options.prompt, runtimeConfig);
+		options.systemPromptOverride !== undefined
+			? options.systemPromptOverride
+			: options.kind === "teammate"
+				? buildTeammateSystemPrompt(options.prompt, runtimeConfig)
+				: buildSubAgentSystemPrompt(options.prompt, runtimeConfig);
 
 	return {
 		...options.configProvider.getConnectionConfig(),
@@ -151,6 +173,9 @@ export function buildDelegatedAgentConfig(
 		logger: runtimeConfig.logger,
 		role: options.role,
 		consumePendingUserMessage: options.consumePendingUserMessage,
+		...(options.initialMessages
+			? { initialMessages: options.initialMessages }
+			: {}),
 	};
 }
 

@@ -13,6 +13,7 @@ import type {
 	SubAgentStartContext,
 } from "../../../extensions/tools/team";
 import { createSpawnAgentTool } from "../../../extensions/tools/team";
+import { computeForkContext } from "../../../extensions/tools/team/context-fork";
 import {
 	buildApprovalConstraintsText,
 	buildSelfRetrievalTask,
@@ -232,6 +233,41 @@ export function createSessionSpawnTool(
 						conversationId,
 					})
 			: undefined,
+		// M6 context fork (§2): compute the parent's effective context —
+		// live messages projected through the compaction sidecar — for the
+		// fork strategy. Runs before any worker exists; a failure surfaces
+		// as a controlled package fallback (§5 class 1), and nested spawns
+		// (a worker delegating its own task) fall back because the calling
+		// agent's context is not the root session's.
+		prepareContextFork: async ({ context }) => {
+			const session = deps.getSession(rootSessionId);
+			const agent = session?.agent;
+			if (!session || !agent) {
+				return undefined;
+			}
+			if (context.agentId !== agent.getAgentId()) {
+				return undefined;
+			}
+			const systemPrompt = await agent.getEffectiveSystemPrompt();
+			if (!systemPrompt) {
+				return undefined;
+			}
+			const outcome = computeForkContext({
+				messages: agent.getMessages(),
+				compactionState: session.compactionState,
+			});
+			if (!outcome.ok) {
+				throw new Error(`${outcome.reason}: ${outcome.message}`);
+			}
+			return {
+				seedMessages: outcome.seedMessages,
+				systemPrompt,
+				warnings:
+					outcome.projection === "applied"
+						? ["fork: compaction projection applied to the worker seed"]
+						: ["fork: parent history seeded without compaction projection"],
+			};
+		},
 		// M3.1 (variant B): a dedicated context agent prepares a persisted
 		// ContextPackage per delegated task. Variant C (worker self-retrieval)
 		// is the explicit config/fallback path. Preparation runs once per
