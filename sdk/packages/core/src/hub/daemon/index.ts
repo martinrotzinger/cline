@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import {
 	closeSync,
+	existsSync,
 	mkdirSync,
 	openSync,
 	readFileSync,
@@ -392,7 +393,22 @@ async function retireLegacySharedHub(owner: HubOwnerContext): Promise<void> {
 
 function resolveDaemonEntryPath(): string {
 	const extension = import.meta.url.endsWith(".ts") ? "ts" : "js";
-	return fileURLToPath(new URL(`./entry.${extension}`, import.meta.url));
+	const adjacent = fileURLToPath(
+		new URL(`./entry.${extension}`, import.meta.url),
+	);
+	if (existsSync(adjacent)) {
+		return adjacent;
+	}
+	// A bundled CLI (e.g. apps/cli dist) computes the sibling URL relative
+	// to its own bundle, where no daemon entry sits next to it — every
+	// detached spawn from a bundle would fail with "Module not found".
+	// Resolve the entry from the core package instead; the adjacent path
+	// stays the fallback for runtimes without import.meta.resolve.
+	try {
+		return fileURLToPath(import.meta.resolve("@cline/core/hub/daemon-entry"));
+	} catch {
+		return adjacent;
+	}
 }
 
 /**
