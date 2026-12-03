@@ -598,6 +598,14 @@ beforeAll(() => {
 	for (const dir of [PROJECT, HOME_DIR]) {
 		mkdirSync(dir, { recursive: true });
 	}
+	// M6: this suite validates the M3.1/M4 context-preparation pipeline, so
+	// pin the context strategy explicitly — the productive default is now
+	// `fork`, which deliberately skips context preparation (no packages).
+	mkdirSync(path.dirname(GLOBAL_SETTINGS_PATH), { recursive: true });
+	writeFileSync(
+		GLOBAL_SETTINGS_PATH,
+		`${JSON.stringify({ contextStrategy: "package" }, null, 2)}\n`,
+	);
 });
 
 afterAll(() => {

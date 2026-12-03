@@ -1,0 +1,637 @@
+// ---------------------------------------------------------------------------
+// Kline M6 context-fork acceptance — productive fork strategy against a real
+// CLI work order, on BOTH runtime backends.
+//
+// Drives the BUILT CLI (apps/cli/dist/index.js) in tuistory PTYs against a
+// live OpenAI-compatible provider (LiteLLM proxy) with a fully ISOLATED
+// environment (own CLINE_DIR/data tree + dedicated hub ports 39774/39775),
+// so neither the running installation nor the M3.3/M4 suites are touched.
+//
+// The settings are seeded with `delegationMode: "always"` ONLY — the context
+// strategy stays at its productive default (`fork`), which is exactly what
+// this suite validates (§1/§2):
+//
+//   1. Bare `/context-strategy` shows the persisted default `fork` (§7).
+//   2. Turn 1 lands a secret sentence in the PARENT's own history.
+//   3. Turn 2 (task-shaped) is routed to an isolated worker. The task text
+//      NEVER contains the secret — only the forked parent context does. The
+//      worker must write the secret into the proof file: proof that the
+//      worker received the parent's effective context (§2).
+//   4. NO context package exists anywhere: a successful fork must not run
+//      the context-preparation pipeline (§1). A silent `package` fallback
+//      would create one and fail the suite.
+//
+// Both suites run the identical scenario: once with the local runtime host
+// and once with the real HUB backend (CLINE_SESSION_BACKEND_MODE=hub), per
+// §8 ("test the actual hub backend path, not only the LocalRuntimeHost").
+//
+// Run with:
+//   bunx vitest run --config vitest.m6-context-fork.config.ts
+// ---------------------------------------------------------------------------
+
+import { spawnSync } from "node:child_process";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { launchTerminal, type Session } from "tuistory";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+// Vitest resolves __dirname to the SOURCE dir (apps/cli/src), so the built
+// CLI lives one level up: apps/cli/dist/index.js.
+const DIST_JS = path.resolve(__dirname, "..", "dist", "index.js");
+
+const PROOF_FILE = "m6-fork-proof.txt";
+/** Exists ONLY in the parent's conversation history — never in the task. */
+const SECRET_SENTENCE = "the amber lantern begins its quiet watch";
+const SECRET_PROMPT = `Please keep this in mind for later: my secret sentence is "${SECRET_SENTENCE}". Reply with just OK.`;
+const FORK_TASK =
+	`Create a file named ${PROOF_FILE} in the current directory. ` +
+	`Its only content must be exactly the secret sentence from my previous message. ` +
+	`If you cannot see any previous message, write FORK-FAILED instead.`;
+
+const LAUNCH_TIMEOUT_MS = 120_000;
+const UI_TIMEOUT_MS = 30_000;
+const IDLE_TIMEOUT_MS = 10 * 60_000;
+const ARTIFACT_TIMEOUT_MS = 180_000;
+
+interface SuitePaths {
+	backendMode: "local" | "hub";
+	root: string;
+	dataDir: string;
+	sessionsDir: string;
+	homeDir: string;
+	project: string;
+	globalSettingsPath: string;
+	pidFile: string;
+	evidenceDir: string;
+	hubPort: string;
+}
+
+function makePaths(backendMode: "local" | "hub"): SuitePaths {
+	const root = `/tmp/kline-m6-fork-${backendMode}`;
+	const dataDir = path.join(root, "data");
+	return {
+		backendMode,
+		root,
+		dataDir,
+		sessionsDir: path.join(dataDir, "sessions"),
+		homeDir: path.join(root, "home"),
+		project: path.join(root, "project"),
+		globalSettingsPath: path.join(dataDir, "settings", "global-settings.json"),
+		pidFile: path.join(root, "cli.pid"),
+		evidenceDir: `/tmp/m6-fork-evidence-${backendMode}`,
+		// Dedicated ports: m33 uses 39771, m4 uses 39773.
+		hubPort: backendMode === "local" ? "39774" : "39775",
+	};
+}
+
+function buildCliEnv(p: SuitePaths): Record<string, string | undefined> {
+	return {
+		HOME: p.homeDir,
+		CLINE_DIR: p.root,
+		CLINE_DATA_DIR: p.dataDir,
+		CLINE_DB_DATA_DIR: path.join(p.dataDir, "db"),
+		CLINE_SESSION_DATA_DIR: p.sessionsDir,
+		CLINE_TEAM_DATA_DIR: path.join(p.dataDir, "teams"),
+		CLINE_PROVIDER_SETTINGS_PATH: path.join(
+			p.dataDir,
+			"settings",
+			"providers.json",
+		),
+		CLINE_GLOBAL_SETTINGS_PATH: p.globalSettingsPath,
+		CLINE_HOOKS_LOG_PATH: path.join(p.dataDir, "logs", "hooks.jsonl"),
+		CLINE_HUB_DISCOVERY_PATH: path.join(
+			p.dataDir,
+			"locks",
+			"hub",
+			"discovery.json",
+		),
+
+		CLINE_MCP_SETTINGS_PATH: path.join(
+			p.dataDir,
+			"settings",
+			"cline_mcp_settings.json",
+		),
+		// The point of this suite: local host vs the real hub backend (§8).
+		CLINE_SESSION_BACKEND_MODE: p.backendMode,
+		CLINE_HUB_PORT: p.hubPort,
+		CLINE_TELEMETRY_DISABLED: "1",
+		CLINE_NO_AUTO_UPDATE: "1",
+		CLINE_DISABLE_CLINE_PASS_NOTICE: "1",
+		// The parent vitest process sets CI/VITEST; clear them so the spawned
+		// CLI renders as a real interactive terminal.
+		CI: undefined,
+		VITEST: undefined,
+		// Hub-hosted sessions leak runtime-personality sentinels into every
+		// child: an inherited CLINE_RUN_AS_HUB_DAEMON=1 makes the spawned CLI
+		// boot as the hub daemon (claims the lock, blocks before the TUI).
+		CLINE_RUN_AS_HUB_DAEMON: undefined,
+		CLINE_CONNECTOR_CLI_LAUNCH: undefined,
+		CLINE_CONNECTOR_SUPERVISED: undefined,
+		CLINE_CONNECTOR_STARTING_INSTANCE: undefined,
+		CLINE_HUB_LAUNCHER_CLIENT: undefined,
+		CLINE_HUB_LAUNCHER_VERSION: undefined,
+		CLINE_HUB_LAUNCHER_TRANSPORT: undefined,
+		CLINE_NO_INTERACTIVE: undefined,
+	};
+}
+
+/** Monotonic deadline helper (Date.now() jumps when the host suspends). */
+function monotonicNow(): number {
+	return performance.now();
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Normalize PTY glyph re-encodings so assertions see real characters. */
+function normalizeScreen(text: string): string {
+	return text.replace(/Â·/g, "·").replace(/â¯/g, "❯").replace(/â/g, "—");
+}
+
+/** Whitespace-insensitive form for screen matching (PTY wraps long lines). */
+function compact(text: string): string {
+	return text.replace(/\s+/g, "");
+}
+
+/**
+ * The region between the two horizontal separators that frame the prompt
+ * input row — chat entries and the dialog never render inside it.
+ */
+function inputRegionOf(text: string): string {
+	const seps = [...text.matchAll(/─{30,}/g)]
+		.map((m) => m.index ?? -1)
+		.filter((i) => i >= 0);
+	if (seps.length >= 2) {
+		return text.slice(seps[seps.length - 2], seps[seps.length - 1]);
+	}
+	return text.slice(-400);
+}
+
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/** A finished turn shows neither cancel hints nor spinner frames. */
+function looksIdle(text: string): boolean {
+	if (text.includes("esc to cancel")) return false;
+	if (text.includes("Esc cancels turn")) return false;
+	return !SPINNER_FRAMES.some((frame) => text.includes(frame));
+}
+
+/** Wait (bounded) until the screen matches, with a labeled error on timeout. */
+async function waitForScreen(
+	session: Session,
+	predicate: (text: string) => boolean,
+	timeoutMs: number,
+	label: string,
+): Promise<string> {
+	try {
+		await session.text({
+			waitFor: (raw) => predicate(normalizeScreen(raw)),
+			timeout: timeoutMs,
+		});
+	} catch (error) {
+		throw new Error(
+			`[${label}] screen predicate not met within ${timeoutMs}ms: ${String(
+				error,
+			)}`,
+		);
+	}
+	return normalizeScreen(await session.text({ timeout: 15_000 }));
+}
+
+/** Wait until the turn is really over (idle + stable across two samples). */
+async function waitForIdle(
+	session: Session,
+	timeoutMs = IDLE_TIMEOUT_MS,
+): Promise<string> {
+	const deadline = monotonicNow() + timeoutMs;
+	let previous: string | undefined;
+	while (monotonicNow() < deadline) {
+		const text = normalizeScreen(await session.text({ timeout: 15_000 }));
+		if (looksIdle(text)) {
+			if (previous !== undefined && text === previous) return text;
+			previous = text;
+		} else {
+			previous = undefined;
+		}
+		await sleep(900);
+	}
+	let last = "";
+	try {
+		last = normalizeScreen(await session.text({ timeout: 5_000 }));
+	} catch {
+		// screen read failed — report the wait failure itself
+	}
+	throw new Error(
+		`[idle] turn did not settle within ${timeoutMs}ms; last screen:\n${last}`,
+	);
+}
+
+/** Async bounded condition poll (files) — never blocks the PTY loop. */
+async function waitForCondition<T>(
+	probe: () => T | undefined | false,
+	timeoutMs: number,
+	label: string,
+	intervalMs = 700,
+): Promise<T> {
+	const deadline = monotonicNow() + timeoutMs;
+	let last: unknown;
+	while (monotonicNow() < deadline) {
+		let value: T | undefined | false;
+		try {
+			value = probe();
+		} catch (error) {
+			last = error;
+			value = undefined;
+		}
+		if (value !== undefined && value !== false) return value;
+		await sleep(intervalMs);
+	}
+	throw new Error(
+		`[${label}] condition not met within ${timeoutMs}ms (last: ${String(last)})`,
+	);
+}
+
+function saveEvidence(p: SuitePaths, name: string, text: string): void {
+	mkdirSync(p.evidenceDir, { recursive: true });
+	writeFileSync(path.join(p.evidenceDir, name), text);
+}
+
+/** Stop a hub daemon owned by THIS suite (pid file) — never any other. */
+function stopOwnHub(p: SuitePaths): void {
+	if (!existsSync(p.pidFile)) return;
+	try {
+		const pid = Number.parseInt(readFileSync(p.pidFile, "utf8").trim(), 10);
+		if (Number.isInteger(pid) && pid > 0) {
+			try {
+				process.kill(pid, 15);
+			} catch {
+				// not running
+			}
+		}
+	} catch {
+		// unreadable pid file — nothing to stop
+	}
+	try {
+		rmSync(p.pidFile, { force: true });
+	} catch {
+		// best-effort
+	}
+}
+
+/** Probe LiteLLM from the harness (no proxy env in this process). */
+async function isLiteLlmUp(): Promise<boolean> {
+	const base = process.env.LITELLM_BASE_URL ?? "http://localhost:4000/v1";
+	try {
+		const response = await fetch(`${base}/models`);
+		return response.ok;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Fresh isolated environment for one backend suite: clean data tree, fresh
+ * provider config, prod-default settings with delegationMode=always (the
+ * context strategy deliberately stays at its productive default `fork`).
+ */
+async function provisionSuite(p: SuitePaths): Promise<void> {
+	stopOwnHub(p);
+	rmSync(p.root, { recursive: true, force: true });
+	rmSync(p.evidenceDir, { recursive: true, force: true });
+	for (const dir of [
+		p.dataDir,
+		p.sessionsDir,
+		p.homeDir,
+		p.project,
+		path.dirname(p.globalSettingsPath),
+		path.dirname(path.join(p.dataDir, "settings", "providers.json")),
+		path.join(p.dataDir, "db"),
+		path.join(p.dataDir, "locks", "hub"),
+		path.join(p.dataDir, "logs"),
+	]) {
+		mkdirSync(dir, { recursive: true });
+	}
+	// Persist ONLY the delegation mode; no contextStrategy key ⇒ the app
+	// default ("fork") must be what the bare command reports (§7).
+	writeFileSync(
+		p.globalSettingsPath,
+		JSON.stringify({ delegationMode: "always" }, null, 2),
+		"utf8",
+	);
+	// Prefill the provider through the CLI's own non-interactive auth setup
+	// (writes providers.json for the LiteLLM proxy).
+	const auth = spawnSync(
+		"bun",
+		[
+			DIST_JS,
+			"auth",
+			"openai-compatible",
+			"-k",
+			"sk-1234567890",
+			"-m",
+			"general",
+			"-b",
+			"http://localhost:4000/v1",
+		],
+		{
+			env: { ...process.env, ...buildCliEnv(p) },
+			encoding: "utf8",
+			timeout: 60_000,
+		},
+	);
+	expect(
+		auth.status,
+		`auth quick setup failed (exit ${auth.status}): ${auth.stderr || auth.stdout}`,
+	).toBe(0);
+}
+
+const PROVIDER_ARGS = [
+	"-P",
+	"openai-compatible",
+	"-m",
+	"general",
+	"-k",
+	"sk-1234567890",
+	"--compaction",
+	"kline",
+];
+
+/**
+ * Launch the real built CLI behind a PID-file wrapper (m4 pattern) so the
+ * quit path can wait for the REAL process exit. Ports/data are isolated per
+ * backend suite via buildCliEnv.
+ */
+async function launchCli(
+	p: SuitePaths,
+	cwd: string,
+	label: string,
+): Promise<Session> {
+	rmSync(p.pidFile, { force: true });
+	// $$ is the wrapping shell's PID; exec replaces it with the CLI process,
+	// so the recorded PID IS the CLI process.
+	const wrapper = `echo $$ > ${p.pidFile}; exec bun ${DIST_JS} ${PROVIDER_ARGS.join(" ")}`;
+	const session = await launchTerminal({
+		command: "sh",
+		args: ["-c", wrapper],
+		cwd,
+		env: buildCliEnv(p),
+		cols: 130,
+		rows: 50,
+		waitForDataTimeout: LAUNCH_TIMEOUT_MS,
+	});
+	await waitForScreen(
+		session,
+		(t) => /─{30,}/.test(inputRegionOf(t)) || t.includes("─".repeat(30)),
+		60_000,
+		`${label}-tui-ready`,
+	);
+	return session;
+}
+
+function cliPid(p: SuitePaths): number {
+	return Number.parseInt(readFileSync(p.pidFile, "utf8").trim(), 10);
+}
+
+function processAlive(pid: number): boolean {
+	try {
+		process.kill(pid, 0);
+	} catch {
+		return false;
+	}
+	// Reap-aware: a zombie (state Z) counts as dead.
+	try {
+		const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+		const procState = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+		return procState !== "Z";
+	} catch {
+		return true;
+	}
+}
+
+/** Bounded wait for a real process exit — the quit path's turn-in point. */
+async function awaitProcessExit(
+	pid: number,
+	timeoutMs = 60_000,
+): Promise<void> {
+	const deadline = monotonicNow() + timeoutMs;
+	while (monotonicNow() < deadline) {
+		if (!processAlive(pid)) return;
+		await sleep(300);
+	}
+	throw new Error(
+		`process ${pid} still alive after ${timeoutMs}ms (real process exit required)`,
+	);
+}
+
+/**
+ * Type a prompt and submit with enter-retries until it actually leaves the
+ * input row (copied from the m4 acceptance pattern: PTY renders are racing).
+ */
+async function submitPrompt(
+	session: Session,
+	text: string,
+	label: string,
+): Promise<void> {
+	await session.type(text);
+	let lastError: unknown;
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		await session.press("enter");
+		try {
+			await waitForScreen(
+				session,
+				(t) => !compact(inputRegionOf(t)).includes(compact(text)),
+				8_000,
+				`${label}-submit-${attempt}`,
+			);
+			return;
+		} catch (error) {
+			lastError = error;
+		}
+	}
+	throw new Error(
+		`[${label}] prompt never left the input row after 3 enter presses: ${String(
+			lastError,
+		)}`,
+	);
+}
+
+/** All non-empty `contextPackages` directories below a tree. */
+function usedContextPackages(root: string): string[] {
+	const found: string[] = [];
+	const walk = (dir: string): void => {
+		let entries: ReturnType<typeof readdirSync>;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true }) as never;
+		} catch {
+			return;
+		}
+		for (const entry of entries as unknown as Array<{
+			name: string;
+			isDirectory(): boolean;
+		}>) {
+			const full = path.join(dir, entry.name);
+			if (!entry.isDirectory()) continue;
+			if (entry.name === "contextPackages") {
+				// A package the pipeline actually populated counts as used.
+				if (readdirSync(full).length > 0) found.push(full);
+				continue;
+			}
+			walk(full);
+		}
+	};
+	walk(root);
+	return found;
+}
+
+/** Recursively collect every `pid` value of an arbitrary JSON shape. */
+function collectPids(node: unknown, out: number[]): void {
+	if (typeof node === "number" && Number.isInteger(node)) {
+		out.push(node);
+		return;
+	}
+	if (Array.isArray(node)) {
+		for (const item of node) collectPids(item, out);
+		return;
+	}
+	if (node && typeof node === "object") {
+		for (const [key, value] of Object.entries(node)) {
+			if (key === "pid" && typeof value === "number") out.push(value);
+			else collectPids(value, out);
+		}
+	}
+}
+
+for (const backendMode of ["local", "hub"] as const) {
+	describe(`M6 context fork acceptance (backend=${backendMode})`, () => {
+		const p = makePaths(backendMode);
+		let session: Session | undefined;
+		let launched = false;
+
+		beforeAll(async () => {
+			expect(
+				existsSync(DIST_JS),
+				`built CLI missing at ${DIST_JS} — run the CLI build first`,
+			).toBe(true);
+			expect(
+				await isLiteLlmUp(),
+				"LiteLLM proxy not reachable on :4000 — start it before this suite",
+			).toBe(true);
+			await provisionSuite(p);
+			session = await launchCli(p, p.project, backendMode);
+			launched = true;
+		}, 240_000);
+
+		afterAll(async () => {
+			if (session && launched) {
+				try {
+					await submitPrompt(session, "/quit", "quit");
+				} catch {
+					// fall through to process wait / cleanup
+				}
+				try {
+					await awaitProcessExit(cliPid(p));
+				} catch {
+					// force-close below still runs
+				}
+				try {
+					session.close();
+				} catch {
+					// already closed
+				}
+			}
+			stopOwnHub(p);
+		}, 90_000);
+
+		it("reports the productive default fork strategy (§7)", async () => {
+			const s = session;
+			expect(s).toBeTruthy();
+			await submitPrompt(s as Session, "/context-strategy", "strategy");
+			const screen = await waitForScreen(
+				s as Session,
+				(t) => /fork/i.test(inputRegionOf(t)),
+				UI_TIMEOUT_MS,
+				"strategy-default",
+			);
+			saveEvidence(p, "strategy-default.txt", screen);
+			expect(compact(inputRegionOf(screen).toLowerCase())).toContain("fork");
+		}, 60_000);
+
+		it(
+			"forks the parent context: the worker reads a parent-only secret (§2)",
+			async () => {
+				const s = session as Session;
+				// Turn 1: the secret enters ONLY the parent's own history.
+				await submitPrompt(s, SECRET_PROMPT, "secret");
+				await waitForIdle(s);
+				// Turn 2: task-shaped ⇒ delegated (delegationMode=always). The
+				// task text never contains the secret; only the forked parent
+				// context does. Failure to fork ⇒ FORK-FAILED.
+				await submitPrompt(s, FORK_TASK, "fork-task");
+				const taskScreen = await waitForIdle(s);
+				saveEvidence(p, "after-fork-task.txt", taskScreen);
+				const proof = await waitForCondition(
+					() => {
+						const file = path.join(p.project, PROOF_FILE);
+						if (!existsSync(file)) return undefined;
+						return readFileSync(file, "utf8");
+					},
+					ARTIFACT_TIMEOUT_MS,
+					"proof-file",
+				);
+				saveEvidence(p, "proof-file.txt", proof);
+				expect(
+					compact(proof),
+					`worker did not see the parent-only secret — fork failed or task leaked:\n${proof}`,
+				).toContain(compact(SECRET_SENTENCE));
+			},
+			20 * 60_000,
+		);
+
+		it("runs the fork without creating any context package (§1)", async () => {
+			const packages = usedContextPackages(p.dataDir);
+			saveEvidence(
+				p,
+				"context-packages.txt",
+				packages.length > 0
+					? packages.join("\n")
+					: "(none — fork did not run the preparation pipeline)",
+			);
+			expect(
+				packages,
+				`fork must not run context preparation, found: ${packages.join(", ")}`,
+			).toEqual([]);
+		}, 60_000);
+
+		it.runIf(backendMode === "hub")(
+			"exercised the real hub backend, not a local-only fallback (§8)",
+			async () => {
+				const discovery = path.join(
+					p.dataDir,
+					"locks",
+					"hub",
+					"discovery.json",
+				);
+				expect(
+					existsSync(discovery),
+					"hub discovery file missing — hub backend path was not used",
+				).toBe(true);
+				const parsed: unknown = JSON.parse(readFileSync(discovery, "utf8"));
+				const pids: number[] = [];
+				collectPids(parsed, pids);
+				expect(pids.length).toBeGreaterThan(0);
+				saveEvidence(p, "hub-discovery.json", JSON.stringify(parsed, null, 2));
+				// While the suite's CLI is quit the daemon may be stopping;
+				// requiring a recorded pid proves the hub path was real.
+			},
+			60_000,
+		);
+	});
+}

@@ -504,6 +504,20 @@ function resetDataDir(): void {
 	for (const dir of [PROJECT_A, PROJECT_B, PROJECT_C, HOME_DIR, EVIDENCE_DIR]) {
 		mkdirSync(dir, { recursive: true });
 	}
+	// M6: this suite validates the M3.1 context-preparation artifacts
+	// (contextPackageId must survive restarts), so pin the context strategy
+	// explicitly — the productive default is now `fork`, which deliberately
+	// skips context preparation.
+	const settingsPath = path.join(
+		DATA_DIR,
+		"settings",
+		"global-settings.json",
+	);
+	mkdirSync(path.dirname(settingsPath), { recursive: true });
+	writeFileSync(
+		settingsPath,
+		`${JSON.stringify({ contextStrategy: "package" }, null, 2)}\n`,
+	);
 }
 
 beforeAll(resetDataDir);
