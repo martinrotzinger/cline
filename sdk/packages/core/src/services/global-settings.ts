@@ -62,6 +62,15 @@ const GlobalDelegationModeSchema = z.enum(["off", "auto", "always"]);
 
 export type GlobalDelegationMode = z.infer<typeof GlobalDelegationModeSchema>;
 
+/**
+ * M6 §1: how a new subagent receives its context. `fork` (default) inherits
+ * the parent's effective model context; `package` runs the M3.1
+ * context-preparation pipeline. Independent of the delegation mode.
+ */
+const GlobalContextStrategySchema = z.enum(["fork", "package"]);
+
+export type GlobalContextStrategy = z.infer<typeof GlobalContextStrategySchema>;
+
 export const GlobalSettingsSchema = z
 	.object({
 		telemetryOptOut: z.boolean().default(false).catch(false),
@@ -70,6 +79,7 @@ export const GlobalSettingsSchema = z
 		compactionEnabled: z.boolean().optional().catch(undefined),
 		planActMode: GlobalPlanActModeSchema.optional().catch(undefined),
 		delegationMode: GlobalDelegationModeSchema.optional().catch(undefined),
+		contextStrategy: GlobalContextStrategySchema.optional().catch(undefined),
 		toolAutoApprove: z.boolean().optional().catch(undefined),
 		tuiTheme: z.string().optional().catch(undefined),
 		cloudModelId: z.string().optional().catch(undefined),
@@ -87,6 +97,7 @@ export const GlobalSettingsSchema = z
 			compactionEnabled?: boolean;
 			planActMode?: GlobalPlanActMode;
 			delegationMode?: GlobalDelegationMode;
+			contextStrategy?: GlobalContextStrategy;
 			toolAutoApprove?: boolean;
 			tuiTheme?: string;
 			cloudModelId?: string;
@@ -109,6 +120,9 @@ export const GlobalSettingsSchema = z
 		}
 		if (settings.delegationMode) {
 			normalized.delegationMode = settings.delegationMode;
+		}
+		if (settings.contextStrategy) {
+			normalized.contextStrategy = settings.contextStrategy;
 		}
 		if (settings.toolAutoApprove !== undefined) {
 			normalized.toolAutoApprove = settings.toolAutoApprove;
@@ -335,6 +349,21 @@ export function setDelegationModeGlobally(
 	delegationMode: GlobalDelegationMode,
 ): void {
 	writeGlobalSettings({ ...readGlobalSettings(), delegationMode });
+}
+
+/**
+ * M6 §7: the persisted context strategy for NEW delegations. Defaults to
+ * `fork` when never set. Read per spawn, so a change applies immediately to
+ * new workers and never to running ones.
+ */
+export function readContextStrategyGlobally(): GlobalContextStrategy {
+	return readGlobalSettings().contextStrategy ?? "fork";
+}
+
+export function setContextStrategyGlobally(
+	contextStrategy: GlobalContextStrategy,
+): void {
+	writeGlobalSettings({ ...readGlobalSettings(), contextStrategy });
 }
 
 export function readToolAutoApproveGlobally(): boolean | undefined {

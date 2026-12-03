@@ -8,6 +8,7 @@ export type CommandPaletteAction =
 	| "plugins"
 	| "agents"
 	| "delegation"
+	| "context-strategy"
 	| "compact"
 	| "skills"
 	| "fork"
@@ -103,6 +104,22 @@ const ACTION_ITEMS: Array<{
 			"off",
 			"auto",
 			"always",
+		],
+	},
+	{
+		action: "context-strategy",
+		label: "Context Strategy",
+		// Deliberately NOT Opt+F: option+f must stay free for word
+		// navigation in the input (see command-palette.test.ts).
+		shortcut: "Opt+N",
+		description: "Context strategy for new delegations (fork|package)",
+		keywords: [
+			"context",
+			"strategy",
+			"fork",
+			"package",
+			"context fork",
+			"delegation",
 		],
 	},
 	{

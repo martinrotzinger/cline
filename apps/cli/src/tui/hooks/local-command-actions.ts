@@ -1,6 +1,8 @@
 import {
 	type GlobalDelegationMode,
+	readContextStrategyGlobally,
 	readDelegationModeGlobally,
+	setContextStrategyGlobally,
 	setDelegationModeGlobally,
 } from "@cline/core";
 import type { LocalSlashCommandInvocation } from "../utils/skill-command-input";
@@ -28,18 +30,22 @@ export interface LocalSlashCommandActionInput {
 }
 
 const DELEGATION_USAGE = "Usage: /delegation [off|auto|always]";
+const CONTEXT_STRATEGY_USAGE = "Usage: /context-strategy [fork|package]";
 
 /**
- * Pulls the argument following the `/delegation` token out of the raw
+ * Pulls the argument following the given command token out of the raw
  * invocation text (e.g. "/delegation always"). Returns undefined when the
  * command was invoked without an argument (typed bare or picked from the
  * palette, which passes no invocation).
  */
-function extractDelegationArg(text: string | undefined): string | undefined {
+function extractCommandArg(
+	text: string | undefined,
+	commandName: string,
+): string | undefined {
 	if (!text) return undefined;
 	const tokens = text.trim().split(/\s+/);
 	const index = tokens.findIndex(
-		(token) => token.replace(/^\/+/, "").toLowerCase() === "delegation",
+		(token) => token.replace(/^\/+/, "").toLowerCase() === commandName,
 	);
 	if (index < 0) return undefined;
 	return tokens[index + 1];
@@ -59,6 +65,20 @@ function parseDelegationMode(
 		normalized === "auto" ||
 		normalized === "always"
 	) {
+		return normalized;
+	}
+	return undefined;
+}
+
+/**
+ * M6 §7: tri-state parser for the persisted context strategy (fork|package),
+ * same control-flow shape as parseDelegationMode.
+ */
+function parseContextStrategy(
+	value: string | undefined,
+): "fork" | "package" | undefined {
+	const normalized = value?.trim().toLowerCase();
+	if (normalized === "fork" || normalized === "package") {
 		return normalized;
 	}
 	return undefined;
@@ -127,7 +147,7 @@ export function runLocalSlashCommandAction(
 		return true;
 	}
 	if (normalized === "delegation") {
-		const arg = extractDelegationArg(input.invocation?.text);
+		const arg = extractCommandArg(input.invocation?.text, "delegation");
 		const mode = parseDelegationMode(arg);
 		if (mode !== undefined) {
 			setDelegationModeGlobally(mode);
@@ -138,6 +158,24 @@ export function runLocalSlashCommandAction(
 			input.appendStatus(`delegation=${readDelegationModeGlobally()}`);
 		}
 		input.appendStatus(DELEGATION_USAGE);
+		return true;
+	}
+	if (normalized === "context-strategy") {
+		// M6 §7: bare invocation shows the persisted strategy; an argument
+		// persists the new one. Applies immediately to NEW delegations only
+		// (read per spawn) — running workers are never touched.
+		const arg = extractCommandArg(input.invocation?.text, "context-strategy");
+		const strategy = parseContextStrategy(arg);
+		if (strategy !== undefined) {
+			setContextStrategyGlobally(strategy);
+			input.appendStatus(`context-strategy=${strategy}`);
+			return true;
+		}
+		if (arg === undefined) {
+			input.appendStatus(`context-strategy=${readContextStrategyGlobally()}`);
+			return true;
+		}
+		input.appendStatus(CONTEXT_STRATEGY_USAGE);
 		return true;
 	}
 	if (normalized === "quit") {

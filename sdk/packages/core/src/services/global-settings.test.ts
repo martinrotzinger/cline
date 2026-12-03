@@ -10,6 +10,7 @@ import {
 	readCloudModelIdGlobally,
 	readCompactionModeGlobally,
 	readCompactionStrategyGlobally,
+	readContextStrategyGlobally,
 	readDelegationModeGlobally,
 	readGlobalSettings,
 	readPlanActModeGlobally,
@@ -19,6 +20,7 @@ import {
 	setCloudModelIdGlobally,
 	setCompactionModeGlobally,
 	setCompactionStrategyGlobally,
+	setContextStrategyGlobally,
 	setDelegationModeGlobally,
 	setDisabledAgentPlugin,
 	setDisabledPlugin,
@@ -348,6 +350,39 @@ describe("global-settings", () => {
 
 			setDelegationModeGlobally("auto");
 			expect(readDelegationModeGlobally()).toBe("auto");
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
+	it("defaults the context strategy to fork and round-trips set values (M6 §7)", async () => {
+		const root = await mkdtemp(join(tmpdir(), "core-global-settings-"));
+		try {
+			const settingsPath = join(root, "global-settings.json");
+			process.env.CLINE_GLOBAL_SETTINGS_PATH = settingsPath;
+
+			// Key absent (and no file at all) reads as the `fork` default (§1).
+			expect(readContextStrategyGlobally()).toBe("fork");
+
+			setContextStrategyGlobally("package");
+			expect(readContextStrategyGlobally()).toBe("package");
+			expect(JSON.parse(await readFile(settingsPath, "utf8"))).toMatchObject({
+				contextStrategy: "package",
+			});
+
+			setContextStrategyGlobally("fork");
+			expect(readContextStrategyGlobally()).toBe("fork");
+
+			// Schema-level: an invalid value is dropped instead of failing parse.
+			expect(
+				GlobalSettingsSchema.parse({
+					contextStrategy: "magic",
+					telemetryOptOut: true,
+				}),
+			).toEqual({
+				autoUpdateEnabled: true,
+				telemetryOptOut: true,
+			});
 		} finally {
 			await rm(root, { recursive: true, force: true });
 		}

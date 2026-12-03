@@ -2,7 +2,10 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readDelegationModeGlobally } from "@cline/core";
+import {
+	readContextStrategyGlobally,
+	readDelegationModeGlobally,
+} from "@cline/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatCompactionStatus } from "../utils/compaction-status";
 import {
@@ -259,6 +262,109 @@ describe("runLocalSlashCommandAction /delegation", () => {
 			expect(appendStatus).toHaveBeenCalledTimes(1);
 			expect(appendStatus).toHaveBeenCalledWith(
 				"Usage: /delegation [off|auto|always]",
+			);
+		});
+	});
+});
+
+describe("runLocalSlashCommandAction /context-strategy", () => {
+	const previousGlobalSettingsPath = process.env.CLINE_GLOBAL_SETTINGS_PATH;
+
+	afterEach(() => {
+		if (previousGlobalSettingsPath === undefined) {
+			delete process.env.CLINE_GLOBAL_SETTINGS_PATH;
+		} else {
+			process.env.CLINE_GLOBAL_SETTINGS_PATH = previousGlobalSettingsPath;
+		}
+	});
+
+	async function withTempSettings<T>(
+		run: (settingsPath: string) => Promise<T>,
+	): Promise<T> {
+		const dir = await mkdtemp(join(tmpdir(), "cline-context-strategy-"));
+		const settingsPath = join(dir, "global-settings.json");
+		process.env.CLINE_GLOBAL_SETTINGS_PATH = settingsPath;
+		try {
+			return await run(settingsPath);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	}
+
+	it("persists a valid strategy switch and echoes it (M6 §7)", async () => {
+		await withTempSettings(async (settingsPath) => {
+			const appendStatus = vi.fn();
+			const handled = runLocalSlashCommandAction({
+				name: "context-strategy",
+				invocation: {
+					text: "/context-strategy package",
+					cursorOffset: "/context-strategy package".length,
+				},
+				...makeActions({ appendStatus }),
+			});
+
+			expect(handled).toBe(true);
+			expect(readContextStrategyGlobally()).toBe("package");
+			expect(JSON.parse(await readFile(settingsPath, "utf8"))).toMatchObject({
+				contextStrategy: "package",
+			});
+			expect(appendStatus).toHaveBeenCalledTimes(1);
+			expect(appendStatus).toHaveBeenCalledWith("context-strategy=package");
+		});
+	});
+
+	it("switches back to fork", async () => {
+		await withTempSettings(async () => {
+			const appendStatus = vi.fn();
+			runLocalSlashCommandAction({
+				name: "context-strategy",
+				invocation: {
+					text: "/context-strategy fork",
+					cursorOffset: "/context-strategy fork".length,
+				},
+				...makeActions({ appendStatus }),
+			});
+
+			expect(readContextStrategyGlobally()).toBe("fork");
+			expect(appendStatus).toHaveBeenCalledWith("context-strategy=fork");
+		});
+	});
+
+	it("bare invocation shows the persisted strategy (default fork)", async () => {
+		await withTempSettings(async (settingsPath) => {
+			const appendStatus = vi.fn();
+			const handled = runLocalSlashCommandAction({
+				name: "context-strategy",
+				...makeActions({ appendStatus }),
+			});
+
+			expect(handled).toBe(true);
+			expect(readContextStrategyGlobally()).toBe("fork");
+			expect(appendStatus).toHaveBeenCalledTimes(1);
+			expect(appendStatus).toHaveBeenCalledWith("context-strategy=fork");
+			// Read-only display: nothing is written until an argument is given.
+			expect(existsSync(settingsPath)).toBe(false);
+		});
+	});
+
+	it("rejects an invalid strategy with usage and leaves the setting unchanged", async () => {
+		await withTempSettings(async (settingsPath) => {
+			const appendStatus = vi.fn();
+			const handled = runLocalSlashCommandAction({
+				name: "context-strategy",
+				invocation: {
+					text: "/context-strategy bogus",
+					cursorOffset: "/context-strategy bogus".length,
+				},
+				...makeActions({ appendStatus }),
+			});
+
+			expect(handled).toBe(true);
+			expect(readContextStrategyGlobally()).toBe("fork");
+			expect(existsSync(settingsPath)).toBe(false);
+			expect(appendStatus).toHaveBeenCalledTimes(1);
+			expect(appendStatus).toHaveBeenCalledWith(
+				"Usage: /context-strategy [fork|package]",
 			);
 		});
 	});
