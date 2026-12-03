@@ -469,7 +469,17 @@ export function createSpawnAgentTool(
 				}
 			}
 			try {
-				const result = await subAgent.run(workerTask);
+				// M6 §2: a fork-seeded worker's store already holds the parent's
+				// effective context. `run()` starts a BLANK assignment — it
+				// resets the conversation (fresh run semantics), which would
+				// destroy the fork seed before the task message lands. Mirror
+				// the host's turn policy (local-runtime-host `shouldContinue`):
+				// continue whenever the conversation already holds messages,
+				// run only for a blank (package-strategy) worker.
+				const seeded = subAgent.getMessages().length > 0;
+				const result = seeded
+					? await subAgent.continue(workerTask)
+					: await subAgent.run(workerTask);
 				runControl.markSettled();
 				if (config.onSubAgentControlClosed) {
 					try {

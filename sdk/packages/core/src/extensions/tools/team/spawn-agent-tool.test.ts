@@ -1,10 +1,7 @@
 import type { AgentConfig } from "@cline/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createDelegatedAgentConfigProvider } from "./delegated-agent";
-import {
-	createUxVerifierTool,
-	UX_VERIFIER_INSTRUCTIONS,
-} from "./ux-verification";
+import { createUxVerifierTool } from "./ux-verification";
 
 type AgentExtension = NonNullable<AgentConfig["extensions"]>[number];
 
@@ -16,8 +13,19 @@ const agentConstructorSpy = vi.fn();
 vi.mock("../../../runtime/orchestration/session-runtime-orchestrator", () => {
 	return {
 		SessionRuntime: class MockSessionRuntime {
+			/**
+			 * Mirrors the real SessionRuntime: the store starts from
+			 * `config.initialMessages` (M6 context fork seed), so the spawn
+			 * tool's run-vs-continue policy sees the same state as in
+			 * production.
+			 */
+			private readonly messages: unknown[];
+
 			constructor(config: unknown) {
 				agentConstructorSpy(config);
+				const initial = (config as { initialMessages?: unknown[] })
+					.initialMessages;
+				this.messages = [...(initial ?? [])];
 			}
 
 			getAgentId(): string {
@@ -32,7 +40,15 @@ vi.mock("../../../runtime/orchestration/session-runtime-orchestrator", () => {
 				return () => {};
 			}
 
+			getMessages(): unknown[] {
+				return [...this.messages];
+			}
+
 			async run(input: string): Promise<unknown> {
+				return runMock(input);
+			}
+
+			async continue(input: string): Promise<unknown> {
 				return runMock(input);
 			}
 		},
