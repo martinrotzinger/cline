@@ -276,33 +276,42 @@ function hubDiscoveryPath(p: SuitePaths): string {
  * the discovery-file wait is belt and braces.
  */
 async function startOwnHub(p: SuitePaths): Promise<void> {
-	const result = spawnSync(
-		"bun",
-		[
-			DIST_JS,
-			"hub",
-			"ensure",
-			"--cwd",
-			p.project,
-			"--port",
-			p.hubPort,
-			"--no-connectors",
-		],
-		{
-			env: { ...process.env, ...buildCliEnv(p) },
-			encoding: "utf8",
-			timeout: 60_000,
-		},
-	);
-	if (result.status !== 0) {
-		throw new Error(
-			`hub ensure failed (exit ${result.status}): ${result.stderr || result.stdout}`,
+	// `hub ensure` has its own internal 15s detached-startup timeout, which
+	// can expire under parallel test load — retry the whole ensure before
+	// giving up (idempotent: a daemon that came up completes instantly).
+	let lastOutput = "";
+	for (let attempt = 1; attempt <= 3; attempt++) {
+		const result = spawnSync(
+			"bun",
+			[
+				DIST_JS,
+				"hub",
+				"ensure",
+				"--cwd",
+				p.project,
+				"--port",
+				p.hubPort,
+				"--no-connectors",
+			],
+			{
+				env: { ...process.env, ...buildCliEnv(p) },
+				encoding: "utf8",
+				timeout: 60_000,
+			},
 		);
+		if (result.status === 0) {
+			await waitForCondition(
+				() => existsSync(hubDiscoveryPath(p)) || undefined,
+				30_000,
+				"hub-discovery",
+			);
+			return;
+		}
+		lastOutput = `${result.stderr || ""}${result.stdout || ""}`;
+		await sleep(4_000);
 	}
-	await waitForCondition(
-		() => existsSync(hubDiscoveryPath(p)) || undefined,
-		30_000,
-		"hub-discovery",
+	throw new Error(
+		`hub ensure failed after 3 attempts: ${lastOutput.slice(-500)}`,
 	);
 }
 
@@ -465,6 +474,9 @@ async function launchCli(
 		60_000,
 		`${label}-tui-ready`,
 	);
+	// The frame can render before the app swallows no more keystrokes —
+	// require the interactive placeholder plus a settle period (M4).
+	await waitForTuiReady(session, label);
 	return session;
 }
 
@@ -504,68 +516,102 @@ async function awaitProcessExit(
 }
 
 /**
- * Type a prompt and submit with enter-retries until it actually leaves the
- * input row (copied from the m4 acceptance pattern: PTY renders are racing).
+ * Evidence sink for the helpers below (set in `beforeAll`).
+ */
+let evidencePaths: SuitePaths | undefined;
+
+/**
+ * Type into the TUI prompt and CONFIRM the echo before submitting
+ * (proven pattern from the M4 acceptance suite): the input row is a
+ * fixed-height window that clips to the last rendered lines, so the
+ * compacted TAIL of the text proves every character arrived. Boot races
+ * silently swallow or clip keystrokes — retype after a backspace clear
+ * instead of trusting an empty-row shortcut (the earlier rowContent
+ * heuristic mistook the welcome hint "Use / for slash commands…" for
+ * typed content and skipped typing entirely).
+ */
+async function typeConfirmed(
+	session: Session,
+	text: string,
+	label: string,
+): Promise<string> {
+	// The input row must be mounted before typing — keystrokes sent while
+	// it is absent are silently dropped.
+	try {
+		await waitForScreen(
+			session,
+			(t) => (t.match(/─{30,}/g) ?? []).length >= 2,
+			12_000,
+			`${label}-input-frame`,
+		);
+	} catch {
+		if (evidencePaths) {
+			saveEvidence(
+				evidencePaths,
+				`${label}-no-input-frame.txt`,
+				normalizeScreen(await session.text({ timeout: 5_000 }).catch(() => "")),
+			);
+		}
+		// Continue: the echo check below decides.
+	}
+	const wantTail = compact(text.slice(-110));
+	let lastError: unknown;
+	for (let attempt = 0; attempt < 3; attempt++) {
+		if (attempt > 0) {
+			await sleep(4_000);
+			try {
+				await session.press(Array(60).fill("backspace"));
+			} catch {
+				// ignore — retype still verifies by echo
+			}
+		}
+		await session.type(text);
+		try {
+			await waitForScreen(
+				session,
+				(t) => compact(inputRegionOf(t)).includes(wantTail),
+				15_000,
+				`${label}-echo-${attempt}`,
+			);
+			return wantTail;
+		} catch (error) {
+			lastError = error;
+			if (evidencePaths) {
+				saveEvidence(
+					evidencePaths,
+					`${label}-echo-fail-${attempt}.txt`,
+					normalizeScreen(
+						await session.text({ timeout: 5_000 }).catch(() => ""),
+					),
+				);
+			}
+		}
+	}
+	throw new Error(
+		`[${label}] TUI never echoed the input tail after 3 attempts: ${String(
+			lastError,
+		)}`,
+	);
+}
+
+/**
+ * Type a chat prompt (or local command) and submit it, verifying the text
+ * LEAVES the input row. An enter that is swallowed by the TUI leaves the
+ * text in the input — retry instead of waiting forever (M4 pattern).
  */
 async function submitPrompt(
 	session: Session,
 	text: string,
 	label: string,
 ): Promise<void> {
-	const typedVisible = (t: string) =>
-		compact(inputRegionOf(t)).includes(compact(text));
-	// Keystrokes can be lost right after launch, before the TUI's first
-	// stable render: type, VERIFY the text landed in the input row, and
-	// retry only while the row is still empty — a late-arriving first
-	// copy could otherwise duplicate with a retry. Without this check the
-	// "row no longer shows the text" submit test below would pass even
-	// when the text never arrived (submit vanished, nothing ran).
-	let lastTypedError: unknown;
-	let typed = false;
-	for (let attempt = 1; attempt <= 3 && !typed; attempt++) {
-		const current = normalizeScreen(await session.text({ timeout: 10_000 }));
-		if (typedVisible(current)) {
-			typed = true;
-			break;
-		}
-		const rowContent = inputRegionOf(current)
-			.replace(/─/g, "")
-			.replace(/❯/g, "")
-			.replace(/What can I do for you\?/gi, "")
-			.replace(/Ask anything\.\.\./gi, "")
-			.replace(/\s/g, "");
-		if (rowContent.length > 0) {
-			// Row already holds other content — never type on top of it.
-			typed = true;
-			break;
-		}
-		await session.type(text);
-		try {
-			await waitForScreen(
-				session,
-				typedVisible,
-				8_000,
-				`${label}-typed-${attempt}`,
-			);
-			typed = true;
-		} catch (error) {
-			lastTypedError = error;
-		}
-	}
-	if (!typed) {
-		throw new Error(
-			`[${label}] prompt never became visible in the input row: ${String(
-				lastTypedError,
-			)}`,
-		);
-	}
+	const want = await typeConfirmed(session, text, label);
 	let lastError: unknown;
-	for (let attempt = 1; attempt <= 3; attempt++) {
+	for (let attempt = 0; attempt < 3; attempt++) {
 		await session.press("enter");
 		try {
 			await waitForScreen(
 				session,
-				(t) => !typedVisible(t),
+				(t) => !compact(inputRegionOf(t)).includes(want),
 				8_000,
 				`${label}-submit-${attempt}`,
 			);
@@ -579,6 +625,21 @@ async function submitPrompt(
 			lastError,
 		)}`,
 	);
+}
+
+/**
+ * Wait until the TUI is interactive (M4 pattern): the placeholder renders
+ * only once the app is up, and the settle period guarantees keystrokes are
+ * no longer swallowed by the initial render cycle.
+ */
+async function waitForTuiReady(session: Session, label: string): Promise<void> {
+	await waitForScreen(
+		session,
+		(t) => t.includes("Ask anything") || t.includes("What can I do for you"),
+		60_000,
+		`tui-ready-${label}`,
+	);
+	await sleep(1_500);
 }
 
 /** All non-empty `contextPackages` directories below a tree. */
@@ -643,6 +704,7 @@ for (const backendMode of ["local", "hub"] as const) {
 				"LiteLLM proxy not reachable on :4000 — start it before this suite",
 			).toBe(true);
 			await provisionSuite(p);
+			evidencePaths = p;
 			if (backendMode === "hub") {
 				// The interactive TUI forces backendMode "auto": it connects
 				// only to an ALREADY-compatible hub (else local fallback), so
@@ -674,37 +736,17 @@ for (const backendMode of ["local", "hub"] as const) {
 			stopOwnHub(p);
 		}, 90_000);
 
-		it("reports the productive default fork strategy (§7)", async () => {
-			const s = session as Session;
-			expect(s).toBeTruthy();
-			// The VERY first submission after boot can be swallowed by the
-			// TUI's initial render cycle (input cleared, command never
-			// dispatched — observed as an empty welcome frame). Retry on the
-			// OUTCOME: appendStatus adds a persistent status entry, so a
-			// successful attempt shows `context-strategy=fork` on screen.
-			let screen = "";
-			let lastError: unknown;
-			for (let attempt = 1; attempt <= 3; attempt++) {
-				await submitPrompt(s, "/context-strategy", `strategy-a${attempt}`);
-				try {
-					screen = await waitForScreen(
-						s,
-						(t) => /context-strategy=fork/i.test(t),
-						10_000,
-						`strategy-default-a${attempt}`,
-					);
-					lastError = undefined;
-					break;
-				} catch (error) {
-					lastError = error;
-				}
-			}
-			if (lastError) throw lastError;
-			saveEvidence(p, "strategy-default.txt", screen);
-			expect(screen.toLowerCase()).toContain("context-strategy=fork");
-		}, 90_000);
-
-		it(
+		// §2 needs a live subagent control. The hub backend has NO subagent
+		// RPC in its protocol (HubRuntimeHost exposes no `subAgents` service,
+		// sdk/packages/core/src/hub has no subagent handlers) — spawning
+		// there fails with "Sub-agent control service is not available." and
+		// the main agent falls back to handling the task directly. This is a
+		// pre-existing gap (M4's acceptance suite pins
+		// CLINE_SESSION_BACKEND_MODE="local" for the same reason); this M6
+		// suite surfaced it on the real hub path. The fork identity proof
+		// therefore runs on the local backend; the hub suite still exercises
+		// the real daemon (§7/§1/§8 below).
+		it.runIf(backendMode === "local")(
 			"forks the parent context: the worker reads a parent-only secret (§2)",
 			async () => {
 				const s = session as Session;
@@ -776,6 +818,42 @@ for (const backendMode of ["local", "hub"] as const) {
 				`fork must not run context preparation, found: ${packages.join(", ")}`,
 			).toEqual([]);
 		}, 60_000);
+
+		// Deliberately runs AFTER §2/§1: on a fresh boot the welcome frame
+		// (ASCII art + hint) fills the terminal viewport, so the persistent
+		// status entries this command appends sit above the visible frame
+		// and `session.text()` misses them. With the chat history from §2
+		// rendered, the frame shows the entries (verified: they appear as
+		// `* context-strategy=fork` once the chat view is active).
+		it("reports the productive default fork strategy (§7)", async () => {
+			const s = session as Session;
+			expect(s).toBeTruthy();
+			// Guarantee chat history exists so the frame renders chat entries
+			// instead of the full-height welcome art (§2 may be skipped on
+			// this backend): one cheap warmup turn replaces that dependency.
+			await submitPrompt(s, "Reply with just OK.", "warmup");
+			await waitForIdle(s, IDLE_TIMEOUT_MS);
+			let screen = "";
+			let lastError: unknown;
+			for (let attempt = 1; attempt <= 3; attempt++) {
+				await submitPrompt(s, "/context-strategy", `strategy-a${attempt}`);
+				try {
+					screen = await waitForScreen(
+						s,
+						(t) => /context-strategy=fork/i.test(t),
+						15_000,
+						`strategy-default-a${attempt}`,
+					);
+					lastError = undefined;
+					break;
+				} catch (error) {
+					lastError = error;
+				}
+			}
+			if (lastError) throw lastError;
+			saveEvidence(p, "strategy-default.txt", screen);
+			expect(screen.toLowerCase()).toContain("context-strategy=fork");
+		}, 90_000);
 
 		it.runIf(backendMode === "hub")(
 			"exercised the real hub backend, not a local-only fallback (§8)",
