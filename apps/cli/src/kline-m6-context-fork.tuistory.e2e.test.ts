@@ -56,7 +56,6 @@ const FORK_TASK =
 	`If you cannot see any previous message, write FORK-FAILED instead.`;
 
 const LAUNCH_TIMEOUT_MS = 120_000;
-const UI_TIMEOUT_MS = 30_000;
 const IDLE_TIMEOUT_MS = 10 * 60_000;
 const ARTIFACT_TIMEOUT_MS = 180_000;
 
@@ -264,8 +263,81 @@ function saveEvidence(p: SuitePaths, name: string, text: string): void {
 	writeFileSync(path.join(p.evidenceDir, name), text);
 }
 
-/** Stop a hub daemon owned by THIS suite (pid file) — never any other. */
+function hubDiscoveryPath(p: SuitePaths): string {
+	return path.join(p.dataDir, "locks", "hub", "discovery.json");
+}
+
+/**
+ * Start a hub daemon OWNED by this suite (isolated discovery record), for
+ * the backend=hub suite (M6 §8). The interactive TUI hardcodes backendMode
+ * "auto" (session-runtime.ts), which connects only to an ALREADY-compatible
+ * hub and otherwise falls back to the local host — so the daemon must be up
+ * BEFORE the TUI launches. `hub ensure` returns once the daemon is ready;
+ * the discovery-file wait is belt and braces.
+ */
+async function startOwnHub(p: SuitePaths): Promise<void> {
+	const result = spawnSync(
+		"bun",
+		[
+			DIST_JS,
+			"hub",
+			"ensure",
+			"--cwd",
+			p.project,
+			"--port",
+			p.hubPort,
+			"--no-connectors",
+		],
+		{
+			env: { ...process.env, ...buildCliEnv(p) },
+			encoding: "utf8",
+			timeout: 60_000,
+		},
+	);
+	if (result.status !== 0) {
+		throw new Error(
+			`hub ensure failed (exit ${result.status}): ${result.stderr || result.stdout}`,
+		);
+	}
+	await waitForCondition(
+		() => existsSync(hubDiscoveryPath(p)) || undefined,
+		30_000,
+		"hub-discovery",
+	);
+}
+
+/** Stop a hub daemon owned by THIS suite — never any other. */
 function stopOwnHub(p: SuitePaths): void {
+	// Graceful path: `hub stop` resolves OUR isolated discovery record from
+	// the env and drains only that daemon (idempotent when none is running).
+	try {
+		const stop = spawnSync(
+			"bun",
+			[DIST_JS, "hub", "stop", "--cwd", p.project],
+			{
+				env: { ...process.env, ...buildCliEnv(p) },
+				encoding: "utf8",
+				timeout: 20_000,
+			},
+		);
+		if (stop.status !== 0 && existsSync(hubDiscoveryPath(p))) {
+			// Fallback: signal the daemon recorded in OUR discovery file.
+			try {
+				const parsed: unknown = JSON.parse(
+					readFileSync(hubDiscoveryPath(p), "utf8"),
+				);
+				const pids: number[] = [];
+				collectPids(parsed, pids);
+				for (const pid of pids) {
+					if (Number.isInteger(pid) && pid > 0) process.kill(pid, 15);
+				}
+			} catch {
+				// unreadable record — nothing further to stop
+			}
+		}
+	} catch {
+		// best-effort
+	}
 	if (!existsSync(p.pidFile)) return;
 	try {
 		const pid = Number.parseInt(readFileSync(p.pidFile, "utf8").trim(), 10);
@@ -571,6 +643,12 @@ for (const backendMode of ["local", "hub"] as const) {
 				"LiteLLM proxy not reachable on :4000 — start it before this suite",
 			).toBe(true);
 			await provisionSuite(p);
+			if (backendMode === "hub") {
+				// The interactive TUI forces backendMode "auto": it connects
+				// only to an ALREADY-compatible hub (else local fallback), so
+				// the suite's own daemon must be up before the TUI starts.
+				await startOwnHub(p);
+			}
 			session = await launchCli(p, p.project, backendMode);
 			launched = true;
 		}, 240_000);
@@ -597,20 +675,34 @@ for (const backendMode of ["local", "hub"] as const) {
 		}, 90_000);
 
 		it("reports the productive default fork strategy (§7)", async () => {
-			const s = session;
+			const s = session as Session;
 			expect(s).toBeTruthy();
-			await submitPrompt(s as Session, "/context-strategy", "strategy");
-			// appendStatus renders into the status line, NOT the input region
-			// framed by the separators — match the whole screen.
-			const screen = await waitForScreen(
-				s as Session,
-				(t) => /context-strategy=fork/i.test(t),
-				UI_TIMEOUT_MS,
-				"strategy-default",
-			);
+			// The VERY first submission after boot can be swallowed by the
+			// TUI's initial render cycle (input cleared, command never
+			// dispatched — observed as an empty welcome frame). Retry on the
+			// OUTCOME: appendStatus adds a persistent status entry, so a
+			// successful attempt shows `context-strategy=fork` on screen.
+			let screen = "";
+			let lastError: unknown;
+			for (let attempt = 1; attempt <= 3; attempt++) {
+				await submitPrompt(s, "/context-strategy", `strategy-a${attempt}`);
+				try {
+					screen = await waitForScreen(
+						s,
+						(t) => /context-strategy=fork/i.test(t),
+						10_000,
+						`strategy-default-a${attempt}`,
+					);
+					lastError = undefined;
+					break;
+				} catch (error) {
+					lastError = error;
+				}
+			}
+			if (lastError) throw lastError;
 			saveEvidence(p, "strategy-default.txt", screen);
 			expect(screen.toLowerCase()).toContain("context-strategy=fork");
-		}, 60_000);
+		}, 90_000);
 
 		it(
 			"forks the parent context: the worker reads a parent-only secret (§2)",
