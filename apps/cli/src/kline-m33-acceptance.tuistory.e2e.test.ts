@@ -508,11 +508,7 @@ function resetDataDir(): void {
 	// (contextPackageId must survive restarts), so pin the context strategy
 	// explicitly — the productive default is now `fork`, which deliberately
 	// skips context preparation.
-	const settingsPath = path.join(
-		DATA_DIR,
-		"settings",
-		"global-settings.json",
-	);
+	const settingsPath = path.join(DATA_DIR, "settings", "global-settings.json");
 	mkdirSync(path.dirname(settingsPath), { recursive: true });
 	writeFileSync(
 		settingsPath,
