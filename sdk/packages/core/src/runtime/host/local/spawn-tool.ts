@@ -252,8 +252,9 @@ export function createSessionSpawnTool(
 			if (!systemPrompt) {
 				return undefined;
 			}
+			const sourceMessages = agent.getMessages();
 			const outcome = computeForkContext({
-				messages: agent.getMessages(),
+				messages: sourceMessages,
 				compactionState: session.compactionState,
 			});
 			if (!outcome.ok) {
@@ -262,10 +263,16 @@ export function createSessionSpawnTool(
 			return {
 				seedMessages: outcome.seedMessages,
 				systemPrompt,
-				warnings:
-					outcome.projection === "applied"
-						? ["fork: compaction projection applied to the worker seed"]
-						: ["fork: parent history seeded without compaction projection"],
+				warnings: [
+					// Diagnostic: distinguishes an empty parent store
+					// (seeded 0/0) from a populated one that projection or
+					// trimming cut down (seeded N/M).
+					`fork: seeded ${outcome.seedMessages.length}/${sourceMessages.length} parent messages${
+						outcome.projection === "applied"
+							? " (compaction projection applied)"
+							: " (no compaction projection)"
+					}`,
+				],
 			};
 		},
 		// M3.1 (variant B): a dedicated context agent prepares a persisted
