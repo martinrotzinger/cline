@@ -598,6 +598,14 @@ beforeAll(() => {
 	for (const dir of [PROJECT, HOME_DIR]) {
 		mkdirSync(dir, { recursive: true });
 	}
+	// Configure the provider HERE, right after the tree wipe: this is the
+	// only place that writes `baseUrl` into the isolated providers.json.
+	// Running it inside the first `it` (as before) meant a `-t`-filtered
+	// run skipped it while beforeAll still wiped the settings — the launched
+	// CLI then persisted provider/model/key WITHOUT baseUrl (PROVIDER_ARGS
+	// carries no `-b`) and openai-compatible fell back to api.openai.com,
+	// failing every turn with "Incorrect API key provided".
+	configureProvider();
 	// M6: this suite validates the M3.1/M4 context-preparation pipeline, so
 	// pin the context strategy explicitly — the productive default is now
 	// `fork`, which deliberately skips context preparation (no packages).
@@ -620,7 +628,7 @@ afterAll(() => {
 
 describe("M4 delegation mode always — real CLI work order", () => {
 	it("persists /delegation always through the TUI", async () => {
-		configureProvider();
+		// Provider configured in beforeAll (survives -t-filtered runs).
 		const session = await launchCli(PROJECT, "initial");
 		saveEvidence(
 			"01-launched.txt",
