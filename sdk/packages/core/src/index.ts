@@ -1023,6 +1023,22 @@ export {
 	resolveEffectiveMaxInputTokens,
 	resolveProviderMaxInputTokens,
 } from "./extensions/context/compaction-shared";
+// M7: single context-budget resolution with explicit provenance. Unlike the
+// legacy helpers above this never returns `undefined`, so callers cannot skip
+// protection by receiving "no limit known".
+export {
+	BUDGET_CONSERVATIVE_TRIGGER_RATIO,
+	BUDGET_FALLBACK_MAX_INPUT_TOKENS,
+	BUDGET_TRIGGER_RATIO,
+	type ContextBudget,
+	type ContextBudgetCandidate,
+	type ContextBudgetConflict,
+	type ContextBudgetDiagnostics,
+	type ContextBudgetInput,
+	type ContextBudgetSource,
+	type ResolveContextBudgetOptions,
+	resolveContextBudget,
+} from "./extensions/context/context-budget";
 export { summarizeConversation } from "./extensions/context/summarize-conversation";
 export {
 	CLINE_PLUGIN_RUNTIME_DIR_ENV,
