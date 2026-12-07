@@ -332,6 +332,47 @@ getrennt und benannt.
 **Tests mit künstlich kleinen Fenstern** (Auftrag §6): 1k/2k/4k über einen
 Fake-Provider — kein Hunderttausende-Token-Verbrauch nötig.
 
+### Stand nach Commit 1 und 2
+
+`d93f5f629` — `resolveContextBudget()` in
+`sdk/packages/core/src/extensions/context/context-budget.ts`, exportiert über
+`@cline/core`. Regeln, die beim Implementieren festgelegt wurden:
+
+- **Ein Limit wird nie geraten.** Unbekannte Limits ergeben ein konservatives
+  Budget *plus* Warnung und werden als `conservative` markiert; die Herkunft
+  jedes Werts steht in `source`.
+- **Eine Quelle, die nur ein Fenster meldet, ist nicht der Prompt-Budget.**
+  Sie wird mit `BUDGET_CONTEXT_WINDOW_INPUT_RATIO` (0.9) abgeleitet, weil das
+  Fenster den Output des Modells enthält. Meldet eine Quelle beides, gilt
+  `min(maxInputTokens, contextWindow)` — genau wie das alte
+  `resolveEffectiveMaxInputTokens`, damit Compaction und Gateway nicht
+  auseinanderlaufen.
+- **Spätere Quellen können das Budget nur senken.** Live-Metadaten der
+  LiteLLM-Instanz (`mimo`: 180000) gewinnen gegen eine optimistische
+  Upstream-Angabe (262144), weil der Proxy das Limit durchsetzt.
+- **Reserven sind opt-in** (`enforceReserves`). Bekannte Limits behalten die
+  etablierte 0.9-Policy bitgleich; die Reserven (Output, Sicherheitsmarge,
+  kommender Turn) werden immer berechnet und ausgewiesen, verschieben den
+  Trigger aber nur, wenn der Aufrufer sie erzwingen muss.
+
+`1d821e1c7` — Compaction nutzt ausschließlich noch `resolveContextBudget()`:
+
+| Vorher | Nachher |
+|---|---|
+| eigener Resolver, konnte vom Gateway abweichen | derselbe Resolver wie das Gateway |
+| unbekanntes Limit ⇒ Auto-Compaction aus | unbekanntes Limit ⇒ konservatives Budget, früherer Trigger |
+| Overflow-Recovery konnte „nicht voll" schließen | Overflow-Recovery kompaktiert immer |
+
+Diagnose enthält jetzt `budgetSource`, `budgetConservative`, die drei Reserven
+und `budgetWarnings` — eine interne Annahme wird nie als Messung geloggt.
+
+Die 24 vor meiner Änderung fehlschlagenden Tests in `src/hub`,
+`src/services/local-runtime-bootstrap*`, `src/extensions/plugin`,
+`src/session/team` und `src/settings` schlagen unverändert fehl (Hub-Ports,
+ETXTBSY, 20s-Timeouts in dieser Umgebung) — keine davon in `extensions/context`
+oder `runtime/orchestration`. Dort laufen 380 Tests grün.
+
+
 ---
 
 ## 9. Offene Punkte / Risiken
