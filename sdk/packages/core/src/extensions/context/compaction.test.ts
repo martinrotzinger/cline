@@ -1,9 +1,11 @@
 import type * as LlmsProviders from "@cline/llms";
+import type { ProviderConfig } from "@cline/shared";
 import {
 	estimateRequestInputTokens,
 	type MessageWithMetadata,
 } from "@cline/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { resolveProviderConfig } from "../../services/llms/provider-defaults";
 import {
 	createSessionCompactionState,
 	projectSessionCompactionState,
@@ -32,9 +34,17 @@ type FakeChunk = Record<string, unknown>;
 
 const createHandlerMock = vi.fn();
 
-vi.mock("@cline/llms", () => ({
-	createHandlerAsync: (config: unknown) => createHandlerMock(config),
-}));
+// Partial mock: only `createHandlerAsync` is replaced. The catalog data and
+// registry (`MODEL_COLLECTIONS_BY_PROVIDER_ID`, `getModelOverridesForProvider`)
+// must stay real so the M7 end-to-end tests can resolve real provider config
+// exactly the way the runtime does.
+vi.mock("@cline/llms", async (importOriginal) => {
+	const actual = await importOriginal<typeof import("@cline/llms")>();
+	return {
+		...actual,
+		createHandlerAsync: (config: unknown) => createHandlerMock(config),
+	};
+});
 
 async function* streamChunks(chunks: FakeChunk[]): AsyncGenerator<FakeChunk> {
 	for (const chunk of chunks) {
@@ -1207,10 +1217,10 @@ describe("createContextCompactionPrepareTurn", () => {
 	it("budgets the complete basic compaction output including the latest turn", () => {
 		const messages: LlmsProviders.Message[] = [
 			{ role: "user", content: "original task" },
-			{ role: "assistant", content: "old assistant " + "x".repeat(10_000) },
+			{ role: "assistant", content: `old assistant ${"x".repeat(10_000)}` },
 			{ role: "user", content: "latest typed prompt" },
 			assistantToolUseMessage("tool-live"),
-			toolResultMessage("tool-live", "live result " + "y".repeat(10_000)),
+			toolResultMessage("tool-live", `live result ${"y".repeat(10_000)}`),
 		];
 
 		const compacted = runForcedBasicCompaction(messages, 700);
@@ -5123,5 +5133,192 @@ describe("createContextCompactionPrepareTurn", () => {
 		expect(
 			projectSessionCompactionState(savedState, currentMessages),
 		).toBeDefined();
+	});
+});
+
+// M7 Phase 3: end-to-end from gateway metadata to the compaction decision.
+//
+// `resolveProviderConfig()` is the only producer of model limits and
+// `createContextCompactionPrepareTurn()` is the only consumer that decides
+// whether to compact. These tests join the two so a bug in either half — a
+// limit that never reaches the model, or a budget that ignores it — fails
+// here rather than only in a live session.
+describe("M7: gateway metadata drives the auto-compaction decision", () => {
+	/** Serve one LiteLLM `/model/info` payload for the duration of a test. */
+	function stubModelInfo(entries: unknown[]) {
+		const fetchMock = vi.fn().mockResolvedValue({
+			ok: true,
+			status: 200,
+			json: async () => ({ data: entries }),
+			text: async () => "",
+		});
+		vi.stubGlobal("fetch", fetchMock);
+		return fetchMock;
+	}
+
+	/**
+	 * Resolve the limits exactly as the runtime does, then hand them to the
+	 * compaction turn as `model.info` — no test-only plumbing in between.
+	 *
+	 * Each call uses a unique base URL because the metadata reader caches
+	 * per endpoint; a shared URL would let one test read another's payload.
+	 */
+	async function prepareWithGatewayLimits(
+		modelId: string,
+		context: {
+			systemPrompt: string;
+			messages: MessageWithMetadata[];
+		},
+	) {
+		const resolved = await resolveProviderConfig(
+			"openai-compatible",
+			undefined,
+			{
+				providerId: "openai-compatible",
+				modelId,
+				apiKey: "gateway-key",
+				baseUrl: `http://${modelId}.gateway.test:4000`,
+			} as ProviderConfig,
+		);
+		const info = resolved?.knownModels?.[modelId];
+		expect(info, `gateway metadata for ${modelId}`).toBeDefined();
+
+		const compact = vi.fn((_context: CoreCompactionContext) => ({
+			messages: [{ role: "user" as const, content: "Compacted" }],
+		}));
+		const notices: string[] = [];
+		const prepareTurn = createContextCompactionPrepareTurn({
+			providerId: "openai-compatible",
+			modelId,
+			compaction: { enabled: true, compact },
+		});
+		const result = await prepareTurn?.({
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			parentAgentId: null,
+			iteration: 1,
+			abortSignal: new AbortController().signal,
+			systemPrompt: context.systemPrompt,
+			tools: [],
+			messages: context.messages,
+			apiMessages: context.messages,
+			model: { id: modelId, provider: "openai-compatible", info },
+			emitStatusNotice: (name: string) => notices.push(name),
+		});
+
+		return { compact, notices, result };
+	}
+
+	// ~4 chars/token, so this is comfortably more than 32K tokens and
+	// comfortably less than 100K.
+	const fiftyThousandTokenPrompt = "x".repeat(200_000);
+
+	it("compacts a request that only exceeds the gateway's real window", async () => {
+		// 32K input budget: the request below is far past it. Without the
+		// gateway metadata the generic 128K default would have let the
+		// request through and the provider would have rejected it.
+		stubModelInfo([
+			{
+				model_name: "small-window",
+				litellm_params: { model: "openai/small-window" },
+				model_info: { max_input_tokens: 32_000 },
+			},
+		]);
+
+		const { compact, notices } = await prepareWithGatewayLimits(
+			"small-window",
+			{
+				systemPrompt: fiftyThousandTokenPrompt,
+				messages: [{ role: "user", content: "hi" }],
+			},
+		);
+
+		expect(compact).toHaveBeenCalledTimes(1);
+		expect(notices).toContain("auto-compacting");
+	});
+
+	it("does not compact a request the gateway's window accommodates", async () => {
+		// The same request against a verified 200K budget: still under the
+		// 0.9 trigger, so compaction must stay out of the way. This is the
+		// half that catches "compact on every turn" regressions.
+		stubModelInfo([
+			{
+				model_name: "large-window",
+				litellm_params: { model: "openai/large-window" },
+				model_info: { max_input_tokens: 200_000 },
+			},
+		]);
+
+		const { compact, result } = await prepareWithGatewayLimits("large-window", {
+			systemPrompt: fiftyThousandTokenPrompt,
+			messages: [{ role: "user", content: "hi" }],
+		});
+
+		expect(compact).not.toHaveBeenCalled();
+		expect(result).toBeUndefined();
+	});
+
+	it("keeps a known gateway limit across turns without re-reading stale values", async () => {
+		stubModelInfo([
+			{
+				model_name: "edited-window",
+				litellm_params: { model: "openai/edited-window" },
+				// The operator raised the limit on the gateway.
+				model_info: { max_input_tokens: 200_000 },
+			},
+		]);
+
+		const { compact } = await prepareWithGatewayLimits("edited-window", {
+			systemPrompt: fiftyThousandTokenPrompt,
+			messages: [{ role: "user", content: "hi" }],
+		});
+
+		expect(compact).not.toHaveBeenCalled();
+	});
+
+	it("still protects the session when the gateway reports no limits", async () => {
+		// Metadata exists but carries no usable limit. The conservative
+		// fallback must still bound the request instead of running
+		// unbounded — unknown is never "unlimited".
+		stubModelInfo([
+			{
+				model_name: "no-limits",
+				litellm_params: { model: "openai/no-limits" },
+			},
+		]);
+
+		const { compact } = await prepareWithGatewayLimits("no-limits", {
+			systemPrompt: "x".repeat(DEFAULT_MAX_INPUT_TOKENS * 3),
+			messages: [{ role: "user", content: "hi" }],
+		});
+
+		expect(compact).toHaveBeenCalledTimes(1);
+	});
+
+	it("never reports an estimated limit as verified", async () => {
+		stubModelInfo([
+			{
+				model_name: "ambiguous",
+				litellm_params: { model: "openai/ambiguous" },
+				model_info: { context_window: 100_000, max_tokens: 4_096 },
+			},
+		]);
+
+		const resolved = await resolveProviderConfig(
+			"openai-compatible",
+			undefined,
+			{
+				providerId: "openai-compatible",
+				modelId: "ambiguous",
+				apiKey: "gateway-key",
+				baseUrl: "http://ambiguous.gateway.test:4000",
+			} as ProviderConfig,
+		);
+		const info = resolved?.knownModels?.ambiguous;
+
+		// The window is real, so it is published; the prompt budget derived
+		// from it must not claim to be a measured input limit.
+		expect(info?.contextWindow).toBe(100_000);
+		expect(info?.limitsInputSource).not.toBe("max_input_tokens");
 	});
 });
