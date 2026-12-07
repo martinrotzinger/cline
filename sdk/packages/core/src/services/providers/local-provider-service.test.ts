@@ -1588,6 +1588,9 @@ describe("addLocalProvider – capabilities", () => {
 		);
 
 		expect(models.map((model) => model.id).sort()).toEqual([
+			// Every spelling a user could configure resolves: the alias, the
+			// upstream id, and the upstream id without its provider prefix.
+			"gpt-4o-mini",
 			"openai/gpt-4o-mini",
 			"private-proxy-model",
 		]);

@@ -755,7 +755,8 @@ describe("resolveProviderConfig", () => {
 		]);
 		expect(resolved?.knownModels?.["openai/gpt-4o-mini"]).toEqual(
 			expect.objectContaining({
-				name: "private-proxy-model",
+				// The upstream id keeps its own name; the alias owns the display name.
+				name: "openai/gpt-4o-mini",
 				maxTokens: 64_000,
 				maxInputTokens: 500_000,
 				capabilities: expect.arrayContaining(["images", "reasoning"]),
@@ -770,6 +771,9 @@ describe("resolveProviderConfig", () => {
 			}),
 		);
 		expect(Object.keys(resolved?.knownModels ?? {}).sort()).toEqual([
+			// Every spelling a user could configure resolves to the same entry:
+			// alias, upstream id, and the provider-prefix-free upstream id.
+			"gpt-4o-mini",
 			"openai/gpt-4o-mini",
 			"private-proxy-model",
 		]);
