@@ -23,17 +23,17 @@ import type {
 import type { ProviderConfig } from "../../types/provider-settings";
 import { runAgenticCompaction } from "./agentic-compaction";
 import { runBasicCompaction } from "./basic-compaction";
-import { runKlineCompaction } from "./kline-compaction";
 import {
 	COMPACTION_TRIGGER_RATIO,
 	createTokenEstimator,
-	DEFAULT_MAX_INPUT_TOKENS,
 	DEFAULT_PRESERVE_RECENT_TOKENS,
 	DEFAULT_TARGET_RATIO,
 	findLatestSummaryIndex,
 	MAX_INPUT_UNDERESTIMATE_FACTOR,
 	resolveEffectiveMaxInputTokens,
 } from "./compaction-shared";
+import { resolveContextBudget } from "./context-budget";
+import { runKlineCompaction } from "./kline-compaction";
 
 export interface ContextPipelinePrepareTurnInput {
 	agentId: string;
@@ -346,15 +346,28 @@ export function createContextCompactionPrepareTurn(
 			maxInputTokens: context.model.info?.maxInputTokens,
 			contextWindow: context.model.info?.contextWindow,
 		});
-		// An unknown model limit is not evidence that the request is full.
-		// Custom models can have any context window; using a guessed limit here
-		// can trigger compaction even on a new session's system prompt/tools.
-		// Manual compaction and provider-confirmed overflow recovery still need
-		// a working budget, so only those modes use the default.
-		if (effectiveMode === "auto" && modelMaxInputTokens === undefined) {
-			return undefined;
-		}
-		const rawMaxInputTokens = modelMaxInputTokens ?? DEFAULT_MAX_INPUT_TOKENS;
+		// M7: an unknown model limit must not disable auto compaction. Previously
+		// this returned early when `modelMaxInputTokens` was undefined, so a
+		// provider that omits max_input_tokens (the openai-compatible/LiteLLM
+		// path) never compacted at all and the session grew until the provider
+		// rejected it. resolveContextBudget() reuses the exact same resolution —
+		// a known limit therefore produces byte-identical arithmetic — but an
+		// unknown limit becomes a documented conservative assumption plus a
+		// warning instead of "do nothing".
+		const contextBudget = resolveContextBudget({
+			inputs: [
+				{
+					source: "provider-runtime",
+					candidate: {
+						maxInputTokens: context.model.info?.maxInputTokens,
+						contextWindow: context.model.info?.contextWindow,
+						maxOutputTokens: context.model.info?.maxTokens,
+					},
+				},
+			],
+			fallbackMaxInputTokens: modelMaxInputTokens,
+		});
+		const rawMaxInputTokens = contextBudget.maxInputTokens;
 		// The char-based estimate under-counts dense content (disassembly, image
 		// dumps, minified sources). When the provider's actual count for the
 		// PREVIOUS request already exceeds our estimate for the (larger) current
@@ -381,14 +394,24 @@ export function createContextCompactionPrepareTurn(
 					)
 				: 1;
 		const maxInputTokens = rawMaxInputTokens / underestimateFactor;
-		const requestTriggerTokens = maxInputTokens * COMPACTION_TRIGGER_RATIO;
+		// Known limits keep the established 0.9 policy exactly. A conservative
+		// (unknown-limit) budget compacts earlier, because the real window may be
+		// smaller than the assumption.
+		const budgetTriggerRatio =
+			contextBudget.effectiveTriggerTokens / contextBudget.maxInputTokens;
+		const requestTriggerTokens = maxInputTokens * budgetTriggerRatio;
 		const messageTriggerTokens = translateRequestBudgetToMessages(
 			requestTriggerTokens,
 			requestOverheadTokens,
 		);
 		// Equivalent to comparing the provider's actual count against the unscaled
 		// trigger, because the budget above already carries the ratio.
-		const shouldCompact = requestInputTokens >= requestTriggerTokens;
+		const shouldCompact =
+			requestInputTokens >= requestTriggerTokens ||
+			// Overflow recovery must always attempt a compaction: the provider has
+			// already rejected this request, so an estimate that says "not full"
+			// is demonstrably wrong.
+			effectiveMode === "overflow_recovery";
 		config.logger?.debug("Context compaction diagnostics", {
 			mode: effectiveMode,
 			strategy,
@@ -406,6 +429,14 @@ export function createContextCompactionPrepareTurn(
 			requestTriggerTokens,
 			messageTriggerTokens,
 			thresholdRatio: COMPACTION_TRIGGER_RATIO,
+			// M7 provenance: which source produced the limit, whether it is a
+			// conservative assumption, and how much of the window is reserved.
+			budgetSource: contextBudget.source,
+			budgetConservative: contextBudget.conservative,
+			budgetReservedOutputTokens: contextBudget.reservedOutputTokens,
+			budgetSafetyReserveTokens: contextBudget.safetyReserveTokens,
+			budgetExpectedNextTurnTokens: contextBudget.expectedNextTurnTokens,
+			budgetWarnings: contextBudget.details.warnings,
 			shouldCompact,
 			messageCount: context.messages.length,
 			apiMessageCount: context.apiMessages.length,
@@ -600,8 +631,8 @@ export function createContextCompactionPrepareTurn(
 					}
 					config.logger?.log(
 						strategy === "kline"
-								? "Kline compaction failed; falling back to basic compaction"
-								: "Agentic compaction failed; falling back to basic compaction",
+							? "Kline compaction failed; falling back to basic compaction"
+							: "Agentic compaction failed; falling back to basic compaction",
 						{
 							severity: "warn",
 							...describeCompactionError(error),
@@ -619,11 +650,15 @@ export function createContextCompactionPrepareTurn(
 				// declined agentic attempt, mirroring the throw-based fallback.
 				// The `threwDuringAgentic` guard avoids re-running basic when the
 				// catch above already handled the failure.
-				if (!threwDuringAgentic && !result?.messages && (strategy === "agentic" || strategy === "kline")) {
+				if (
+					!threwDuringAgentic &&
+					!result?.messages &&
+					(strategy === "agentic" || strategy === "kline")
+				) {
 					config.logger?.log(
 						strategy === "kline"
-								? "Kline compaction declined; falling back to basic compaction"
-								: "Agentic compaction declined; falling back to basic compaction",
+							? "Kline compaction declined; falling back to basic compaction"
+							: "Agentic compaction declined; falling back to basic compaction",
 						{
 							severity: "warn",
 						},

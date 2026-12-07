@@ -139,7 +139,7 @@ describe("resolveContextBudget — source precedence", () => {
 		}
 	});
 
-	it("falls back to the context window when a source reports no input limit", () => {
+	it("derives the prompt budget from a reported context window", () => {
 		const budget = resolveContextBudget({
 			inputs: [
 				{
@@ -148,7 +148,8 @@ describe("resolveContextBudget — source precedence", () => {
 				},
 			],
 		});
-		expect(budget.maxInputTokens).toBe(100_000);
+		// A total window is not fully usable as prompt budget.
+		expect(budget.maxInputTokens).toBe(90_000);
 		expect(budget.contextWindow).toBe(100_000);
 	});
 
@@ -178,6 +179,7 @@ describe("resolveContextBudget — reserves and trigger", () => {
 			],
 			safetyReserveTokens: 10_000,
 			expectedNextTurnTokens: 6_000,
+			enforceReserves: true,
 		});
 		expect(budget.reservedOutputTokens).toBe(32_000);
 		expect(budget.safetyReserveTokens).toBe(10_000);
@@ -185,6 +187,17 @@ describe("resolveContextBudget — reserves and trigger", () => {
 		// 180000 * 0.9 = 162000, but reserves (48000) pull it to 132000.
 		expect(budget.effectiveTriggerTokens).toBe(132_000);
 		expect(budget.effectiveTriggerTokens).toBeLessThan(budget.maxInputTokens);
+	});
+
+	it("keeps the ratio trigger when reserves are not enforced", () => {
+		const budget = resolveContextBudget({
+			inputs: [
+				{ source: "provider-runtime", candidate: { maxInputTokens: 100_000 } },
+			],
+		});
+		// The ratio policy stays authoritative; reserves are still reported.
+		expect(budget.effectiveTriggerTokens).toBe(90_000);
+		expect(budget.reservedOutputTokens).toBe(10_000);
 	});
 
 	it("derives an output reserve when the provider reports none", () => {

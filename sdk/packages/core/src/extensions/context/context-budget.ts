@@ -97,6 +97,16 @@ export interface ResolveContextBudgetOptions {
 	expectedNextTurnTokens?: number;
 	/** Trigger ratio for fully known limits. Default 0.9. */
 	triggerRatio?: number;
+	/**
+	 * When set, the trigger is clamped down to `maxInputTokens - reserves` in
+	 * addition to the ratio, so output plus the coming turn always fit.
+	 *
+	 * Defaults to `false`: the ratio policy stays the primary rule (0.9 of a
+	 * known window), and reserves are reported for diagnostics. Auto compaction
+	 * opts in, because an unbounded output plus the next turn is exactly the
+	 * combination that produced the overflow this resolver addresses.
+	 */
+	enforceReserves?: boolean;
 	/** Trigger ratio used when the budget is conservative. Default 0.7. */
 	conservativeTriggerRatio?: number;
 	/** Used when nothing is known. Default `BUDGET_FALLBACK_MAX_INPUT_TOKENS`. */
@@ -124,6 +134,13 @@ export const BUDGET_TRIGGER_RATIO = 0.9;
 export const BUDGET_CONSERVATIVE_TRIGGER_RATIO = 0.7;
 /** Relative disagreement above which sources are reported as conflicting. */
 export const BUDGET_CONFLICT_THRESHOLD = 0.2;
+/**
+ * Confidence assigned to the common "window without a separate input limit"
+ * case. Providers that only publish `context_window` still have to leave room
+ * for their own output, so the prompt budget is derived rather than assumed to
+ * equal the window.
+ */
+export const BUDGET_CONTEXT_WINDOW_INPUT_RATIO = 0.9;
 export const BUDGET_DEFAULT_OUTPUT_SHARE = 0.1;
 export const BUDGET_DEFAULT_OUTPUT_FLOOR = 4_096;
 export const BUDGET_SAFETY_RESERVE_SHARE = 0.05;
@@ -137,7 +154,7 @@ export function isPositiveFiniteTokens(value: unknown): value is number {
 }
 
 function toPositiveTokens(value: unknown): number | undefined {
-	return isPositiveFiniteTokens(value) ? Math.floor(value) : undefined;
+	return isPositiveFiniteTokens(value) ? value : undefined;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -171,17 +188,27 @@ export function resolveContextBudget(
 
 	for (const input of options.inputs) {
 		const candidate = input.candidate;
-		// `maxInputTokens` and `contextWindow` describe the same budget from
-		// different angles; prefer the explicit input limit and fall back to the
-		// window only when the source reports no input limit at all.
+		// `maxInputTokens` is an explicit prompt budget. A source that also reports
+		// a total window is bounded by the smaller of the two: the window includes
+		// the output the model must still be able to emit, so it can never be
+		// larger than a trustworthy prompt budget. A source that reports *only* a
+		// window still has to leave room for its own output, so derive the budget
+		// from it rather than treating the window as fully usable.
+		const explicitInput = toPositiveTokens(candidate?.maxInputTokens);
+		const window = toPositiveTokens(candidate?.contextWindow);
 		const reported =
-			toPositiveTokens(candidate?.maxInputTokens) ??
-			toPositiveTokens(candidate?.contextWindow);
+			explicitInput === undefined
+				? window !== undefined
+					? window * BUDGET_CONTEXT_WINDOW_INPUT_RATIO
+					: undefined
+				: window === undefined
+					? explicitInput
+					: Math.min(explicitInput, window);
 		if (reported !== undefined) {
 			consideredSources.push(input.source);
 			if (winner === undefined) {
 				winner = { source: input.source, value: reported };
-				winnerContextWindow = toPositiveTokens(candidate?.contextWindow);
+				winnerContextWindow = window;
 			} else if (reported < winner.value) {
 				if (
 					(winner.value - reported) / winner.value >
@@ -195,7 +222,7 @@ export function resolveContextBudget(
 					});
 				}
 				winner = { source: input.source, value: reported };
-				winnerContextWindow = toPositiveTokens(candidate?.contextWindow);
+				winnerContextWindow = window;
 			} else if (
 				(reported - winner.value) / winner.value >
 				BUDGET_CONFLICT_THRESHOLD
@@ -220,9 +247,12 @@ export function resolveContextBudget(
 	const conservative = winner === undefined;
 	const conservativeRatio =
 		options.conservativeTriggerRatio ?? BUDGET_CONSERVATIVE_TRIGGER_RATIO;
+	// A caller-supplied fallback keeps the legacy integral-token arithmetic so
+	// auto compaction cannot disagree with the budget the gateway used.
+	const fallback = toPositiveTokens(options.fallbackMaxInputTokens);
 	const maxInputTokens =
 		winner?.value ??
-		toPositiveTokens(options.fallbackMaxInputTokens) ??
+		(fallback === undefined ? undefined : Math.floor(fallback)) ??
 		BUDGET_FALLBACK_MAX_INPUT_TOKENS;
 	const source: ContextBudgetSource = winner?.source ?? "conservative-fallback";
 
@@ -277,20 +307,22 @@ export function resolveContextBudget(
 		0.05,
 		1,
 	);
-	// Reserves must actually reduce the trigger. A bare 0.9 ratio on a large
-	// window would let an unbounded output plus the coming turn overflow before
-	// compaction ever ran, which is the failure this module exists to prevent.
+	const ratioTriggerTokens = Math.floor(maxInputTokens * triggerRatio);
 	const reserveCeiling = Math.floor(maxInputTokens * BUDGET_MAX_RESERVE_SHARE);
 	const effectiveReserve = Math.min(
 		reservedOutputTokens + safetyReserveTokens + expectedNextTurnTokens,
 		reserveCeiling,
 	);
+	// The ratio alone cannot protect a request whose output allowance plus next
+	// turn exceed what the ratio leaves free, so callers that must guarantee
+	// headroom opt into subtracting the reserves. A bare 0.9 on a large window
+	// would let an unbounded output plus the coming turn overflow before
+	// compaction ever ran, which is the failure this module exists to prevent.
 	const effectiveTriggerTokens = Math.max(
 		1,
-		Math.min(
-			Math.floor(maxInputTokens * triggerRatio),
-			maxInputTokens - effectiveReserve,
-		),
+		options.enforceReserves === true
+			? Math.min(ratioTriggerTokens, maxInputTokens - effectiveReserve)
+			: ratioTriggerTokens,
 	);
 
 	return {

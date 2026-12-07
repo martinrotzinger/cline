@@ -392,8 +392,10 @@ describe("createContextCompactionPrepareTurn", () => {
 		undefined,
 		{ id: "custom-model" },
 		{ id: "custom-model", maxInputTokens: 0, contextWindow: Number.NaN },
-	])("does not auto-compact an unknown input budget (%j)", async (info) => {
-		const compact = vi.fn();
+	])("auto-compacts a request beyond the conservative budget for an unknown input budget (%j)", async (info) => {
+		const compact = vi.fn((_context: CoreCompactionContext) => ({
+			messages: [{ role: "user" as const, content: "Compacted" }],
+		}));
 		const emitStatusNotice = vi.fn();
 		const prepareTurn = createContextCompactionPrepareTurn({
 			providerId: "openai-compatible",
@@ -407,7 +409,7 @@ describe("createContextCompactionPrepareTurn", () => {
 			parentAgentId: null,
 			iteration: 1,
 			abortSignal: new AbortController().signal,
-			// Reproduce a startup request exceeding the old guessed threshold.
+			// Reproduce a startup request exceeding the conservative budget.
 			systemPrompt: "x".repeat(DEFAULT_MAX_INPUT_TOKENS * 3),
 			tools: [],
 			messages,
@@ -416,10 +418,11 @@ describe("createContextCompactionPrepareTurn", () => {
 			emitStatusNotice,
 		});
 
-		expect(result).toBeUndefined();
-		expect(compact).not.toHaveBeenCalled();
-		expect(createHandlerMock).not.toHaveBeenCalled();
-		expect(emitStatusNotice).not.toHaveBeenCalled();
+		// M7: an unknown limit must not disable auto compaction. The
+		// conservative assumption still protects the session, so a request
+		// that far exceeds it has to compact instead of running unbounded.
+		expect(compact).toHaveBeenCalledTimes(1);
+		expect(result?.messages).toEqual([{ role: "user", content: "Compacted" }]);
 	});
 
 	it.each([

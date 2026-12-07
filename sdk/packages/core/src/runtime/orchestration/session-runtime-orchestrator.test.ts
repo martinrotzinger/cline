@@ -965,8 +965,13 @@ describe("SessionRuntime message preparation", () => {
 		expect(compact).toHaveBeenCalledTimes(1);
 		const context = compact.mock.calls[0]?.[0];
 		expect(context?.model.info).toMatchObject({ contextWindow });
+		// M7: the effective prompt budget is the same one the gateway used, so
+		// auto compaction cannot disagree with the request that was sent.
 		expect(context?.budget.request.maxInputTokens).toBe(contextWindow);
-		expect(context?.budget.request.triggerTokens).toBe(contextWindow * 0.9);
+		expect(context?.budget.request.triggerTokens).toBe(
+			Math.floor(contextWindow * 0.9),
+		);
+		expect(context?.budget.request.thresholdRatio).toBe(0.9);
 	});
 
 	it("allows prepareTurn to return only a system prompt", async () => {
