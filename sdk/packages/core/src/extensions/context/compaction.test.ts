@@ -1,5 +1,4 @@
 import type * as LlmsProviders from "@cline/llms";
-import type { ProviderConfig } from "@cline/shared";
 import {
 	estimateRequestInputTokens,
 	type MessageWithMetadata,
@@ -11,6 +10,7 @@ import {
 	projectSessionCompactionState,
 } from "../../session/models/session-compaction";
 import type { CoreCompactionContext } from "../../types/config";
+import type { ProviderConfig } from "../../types/provider-settings";
 import { buildAgenticSummaryInputBudget } from "./agentic-compaction";
 import { runBasicCompaction } from "./basic-compaction";
 import {
@@ -5317,8 +5317,10 @@ describe("M7: gateway metadata drives the auto-compaction decision", () => {
 		const info = resolved?.knownModels?.ambiguous;
 
 		// The window is real, so it is published; the prompt budget derived
-		// from it must not claim to be a measured input limit.
+		// from it must not claim to be a measured input limit. Provenance is
+		// recorded in `metadata`, so it cannot be mistaken for a model field.
 		expect(info?.contextWindow).toBe(100_000);
-		expect(info?.limitsInputSource).not.toBe("max_input_tokens");
+		expect(info?.metadata?.limitsSource).toBe("litellm-model-info");
+		expect(info?.metadata?.limitsInputSource).not.toBe("explicit-input");
 	});
 });
