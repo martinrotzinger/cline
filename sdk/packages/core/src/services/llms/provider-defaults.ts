@@ -141,6 +141,42 @@ async function loadGeneratedProviderModels(): Promise<
 	return Llms.getGeneratedProviderModels();
 }
 
+/**
+ * Marker written into `ModelInfo.metadata.limitsSource` when a limit value came
+ * from the provider's own metadata endpoint rather than a bundled catalogue.
+ */
+const GATEWAY_LIMITS_SOURCE = "litellm-model-info";
+
+/**
+ * Overlay limits reported by the provider's own metadata endpoint onto a
+ * catalogue entry.
+ *
+ * A gateway describes the deployment actually being called, so its figures
+ * replace a bundled catalogue's — but only the fields it actually reported.
+ * A gateway that omits `max_input_tokens` must not erase a catalogue value;
+ * downstream `resolveContextBudget()` then sees `undefined` and falls back
+ * explicitly instead of inheriting a wrong number. Capabilities are left
+ * untouched: a gateway's flags describe its upstream, not the catalogue entry.
+ */
+function applyGatewayLimits(base: ModelInfo, reported: ModelInfo): ModelInfo {
+	return {
+		...base,
+		...(reported.contextWindow !== undefined
+			? { contextWindow: reported.contextWindow }
+			: {}),
+		...(reported.maxInputTokens !== undefined
+			? { maxInputTokens: reported.maxInputTokens }
+			: {}),
+		...(reported.maxTokens !== undefined
+			? { maxTokens: reported.maxTokens }
+			: {}),
+		metadata: {
+			...base.metadata,
+			...reported.metadata,
+		},
+	};
+}
+
 async function mergeKnownModels(
 	providerId: string,
 	defaultKnownModels: Record<string, ModelInfo> = {},
@@ -151,8 +187,28 @@ async function mergeKnownModels(
 	registryModels: Record<string, ModelInfo> = {},
 ): Promise<Record<string, ModelInfo>> {
 	if (providerId === "litellm") {
+		// The gateway is the only source of truth for its own aliases: bundled
+		// catalogues describe upstream models, not the names routed here.
 		return Llms.sortModelsByReleaseDate(privateModels);
 	}
+
+	// Overlay endpoint-reported limits onto the shared catalogue so a
+	// gateway-served model is budgeted against the limits of the deployment
+	// being called, even when the same id also exists in a bundled catalogue.
+	const withGatewayLimits = (models: Record<string, ModelInfo>) =>
+		Object.fromEntries(
+			Object.entries(models).map(([modelId, model]) => {
+				const reported = privateModels[modelId];
+				return [
+					modelId,
+					reported &&
+					reported.metadata?.limitsSource === GATEWAY_LIMITS_SOURCE &&
+					models[modelId]?.metadata?.limitsSource === undefined
+						? applyGatewayLimits(model, reported)
+						: model,
+				];
+			}),
+		) as Record<string, ModelInfo>;
 
 	const generatedProviderModels = await loadGeneratedProviderModels();
 	const generatedKeys = Llms.resolveProviderModelCatalogKeys(providerId);
@@ -199,13 +255,15 @@ async function mergeKnownModels(
 			...userKnownModels,
 		};
 	}
-	const knownModelsWithoutUserOverrides = Llms.sortModelsByReleaseDate({
-		...generated,
-		...defaultKnownModels,
-		...liveModels,
-		...privateModels,
-		...publicModels,
-	});
+	const knownModelsWithoutUserOverrides = withGatewayLimits(
+		Llms.sortModelsByReleaseDate({
+			...generated,
+			...defaultKnownModels,
+			...liveModels,
+			...privateModels,
+			...publicModels,
+		}),
+	);
 
 	if (providerId === "cline") {
 		// Cline recommendations can use Vercel-style ids while the broader
@@ -551,6 +609,7 @@ interface LiteLlmModelInfoResponse {
 		max_output_tokens?: number;
 		max_tokens?: number;
 		max_input_tokens?: number;
+		context_window?: number;
 		supports_vision?: boolean;
 		supports_prompt_caching?: boolean;
 		supports_reasoning?: boolean;
@@ -563,6 +622,93 @@ function normalizeLiteLlmBaseUrl(baseUrl: string | undefined): string {
 		return "http://localhost:4000";
 	}
 	return normalized.endsWith("/v1") ? normalized.slice(0, -3) : normalized;
+}
+
+/**
+ * Limits interpreted from a `/model/info` entry.
+ *
+ * `max_input_tokens` is unambiguous. `max_tokens` is not: depending on the
+ * upstream model it means either "input budget" or "output budget", and
+ * treating an output figure as an input window would size compaction against
+ * a number that never described the prompt. It is therefore only used as the
+ * input budget when no output figure is present, and the ambiguity is recorded
+ * so callers can tell a verified limit from an interpretation.
+ */
+interface InterpretedModelLimits {
+	maxInputTokens?: number;
+	maxTokens?: number;
+	/** Total window the endpoint reported, when it reported one. */
+	contextWindow?: number;
+	/**
+	 * How the input budget was derived. Only `explicit-input` is a verified
+	 * input limit; `derived-total` means the endpoint reported a combined total
+	 * and the prompt budget was inferred from it.
+	 */
+	inputSource?: "explicit-input" | "derived-total" | "ambiguous-max-tokens";
+	/** Endpoint-reported values, retained for diagnostics. */
+	reported?: {
+		maxInputTokens?: number;
+		maxOutputTokens?: number;
+		maxTokens?: number;
+		contextWindow?: number;
+	};
+}
+
+function readPositiveCount(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0
+		? Math.floor(value)
+		: undefined;
+}
+
+function interpretModelLimits(
+	info: LiteLlmModelInfoResponse["model_info"],
+): InterpretedModelLimits {
+	const maxInputTokens = readPositiveCount(info?.max_input_tokens);
+	// An explicit output figure makes `max_tokens` redundant, never an input
+	// budget: gateways commonly set it to the output cap.
+	const maxOutputTokens = readPositiveCount(info?.max_output_tokens);
+	const totalTokens = readPositiveCount(info?.max_tokens);
+	const contextWindow = readPositiveCount(info?.context_window);
+
+	const reported: InterpretedModelLimits["reported"] = {
+		maxInputTokens,
+		maxOutputTokens,
+		maxTokens: totalTokens,
+		contextWindow,
+	};
+
+	const maxTokens = maxOutputTokens ?? totalTokens;
+	if (maxInputTokens !== undefined) {
+		return {
+			maxInputTokens,
+			maxTokens,
+			contextWindow,
+			inputSource: "explicit-input",
+			reported,
+		};
+	}
+	if (contextWindow !== undefined) {
+		// A combined window is not a prompt budget; `resolveContextBudget()`
+		// derives the prompt share because the window still includes output.
+		return {
+			maxInputTokens: contextWindow,
+			maxTokens,
+			contextWindow,
+			inputSource: "derived-total",
+			reported,
+		};
+	}
+	if (totalTokens !== undefined && maxOutputTokens === undefined) {
+		// The only figure available. Use it as the input budget so the session
+		// is still protected, but flag it: this may have been an output cap.
+		return {
+			maxInputTokens: totalTokens,
+			maxTokens: undefined,
+			inputSource: "ambiguous-max-tokens",
+			reported,
+		};
+	}
+	return { maxTokens, reported };
 }
 
 function buildLiteLlmModelInfoUrls(baseUrl: string): string[] {
@@ -578,6 +724,107 @@ async function describeLiteLlmHttpFailure(response: Response): Promise<string> {
 		? `: ${body.slice(0, bodyLimit)}${body.length > bodyLimit ? "..." : ""}`
 		: "";
 	return `HTTP ${response.status}${bodyText}`;
+}
+
+/**
+ * Whether a decoded `/model/info` payload is the LiteLLM shape.
+ *
+ * Detection is by response structure, not by provider id: a LiteLLM-style
+ * endpoint answers with `{ data: [{ model_name, litellm_params, model_info }] }`.
+ * An unrelated OpenAI-compatible server answering `{ data: [{ id }] }` (the
+ * `/v1/models` shape) fails this check and is left untouched. Only the LiteLLM
+ * envelope keys count as evidence — `id`/`object` describe the models-list
+ * shape, so a non-LiteLLM gateway cannot opt itself in by accident.
+ */
+function isLiteLlmModelInfoPayload(
+	payload: unknown,
+): payload is { data: LiteLlmModelInfoResponse[] } {
+	if (!payload || typeof payload !== "object") {
+		return false;
+	}
+	const data = (payload as { data?: unknown }).data;
+	if (!Array.isArray(data)) {
+		return false;
+	}
+	// An empty list is ambiguous (every gateway can answer one), so require at
+	// least one entry carrying LiteLLM-only metadata keys.
+	return data.some(
+		(entry) =>
+			entry !== null &&
+			typeof entry === "object" &&
+			("litellm_params" in entry || "model_info" in entry),
+	);
+}
+
+/**
+ * Candidate ids a configured `modelId` may match for one `/model/info` entry.
+ *
+ * A gateway entry carries up to four identifiers, and users configure any of
+ * them: the alias (`model_name`, what the gateway routes on), the public name
+ * shown in the UI, and the underlying upstream id (`litellm_params.model`,
+ * e.g. `openai/gpt-4o`). All are registered so the configured model resolves
+ * to its metadata regardless of which spelling the user picked.
+ */
+function collectLiteLlmModelIds(model: LiteLlmModelInfoResponse): string[] {
+	const alias = model.model_name?.trim();
+	const upstream = model.litellm_params?.model?.trim();
+	const ids = new Set<string>();
+	if (alias) ids.add(alias);
+	if (upstream) {
+		ids.add(upstream);
+		// `provider/model` upstreams are commonly configured without the
+		// provider prefix; register the bare tail too.
+		const slash = upstream.indexOf("/");
+		if (slash > 0 && slash < upstream.length - 1) {
+			ids.add(upstream.slice(slash + 1));
+		}
+	}
+	return [...ids];
+}
+
+/**
+ * Convert decoded `/model/info` entries into `ModelInfo` records keyed by every
+ * id a user could configure. Returns an empty record when nothing usable is
+ * present, so callers can treat "no metadata" and "no response" identically.
+ */
+function convertLiteLlmModels(
+	entries: LiteLlmModelInfoResponse[],
+): Record<string, ModelInfo> {
+	const models: Record<string, ModelInfo> = {};
+	for (const entry of entries) {
+		const ids = collectLiteLlmModelIds(entry);
+		if (ids.length === 0) {
+			continue;
+		}
+		const info = entry.model_info;
+		const limits = interpretModelLimits(info);
+		const alias = entry.model_name?.trim();
+		for (const id of ids) {
+			const converted = buildModelFromPrivateSource(id, {
+				// The alias carries the gateway's display name; upstream ids
+				// (and their bare tails) are their own names.
+				name: id === alias ? alias : id,
+				contextWindow: limits.contextWindow,
+				maxTokens: limits.maxTokens,
+				maxInputTokens: limits.maxInputTokens,
+				supportsImages: info?.supports_vision,
+				supportsPromptCache: info?.supports_prompt_caching,
+				supportsReasoning: info?.supports_reasoning,
+			});
+			converted.metadata = {
+				...converted.metadata,
+				// Provenance: these limits came from the gateway, and
+				// `inputSource` records whether the prompt budget was a verified
+				// input limit or an interpretation that must not be reported as
+				// verified.
+				limitsSource: "litellm-model-info",
+				limitsInputSource: limits.inputSource ?? "none",
+				limitsReported: limits.reported,
+			};
+			models[id] = converted;
+		}
+	}
+	return models;
 }
 
 async function fetchLiteLlmPrivateModels(
@@ -603,37 +850,16 @@ async function fetchLiteLlmPrivateModels(
 				});
 
 				if (response.ok) {
-					const payload = (await response.json()) as {
-						data?: LiteLlmModelInfoResponse[];
-					};
-					const entries = payload?.data ?? [];
-					const models: Record<string, ModelInfo> = {};
-					for (const model of entries) {
-						const displayName = model.model_name?.trim();
-						const actualModelId = model.litellm_params?.model?.trim();
-						const modelId = actualModelId || displayName;
-						if (!modelId) {
-							continue;
-						}
-						const info = model.model_info;
-						const converted = buildModelFromPrivateSource(modelId, {
-							name: displayName ?? modelId,
-							maxTokens: info?.max_output_tokens ?? info?.max_tokens,
-							maxInputTokens: info?.max_input_tokens ?? info?.max_tokens,
-							supportsImages: info?.supports_vision,
-							supportsPromptCache: info?.supports_prompt_caching,
-							supportsReasoning: info?.supports_reasoning,
-						});
-						models[modelId] = converted;
-						if (displayName) {
-							models[displayName] = {
-								...converted,
-								id: displayName,
-								name: displayName,
-							};
-						}
+					const payload: unknown = await response.json();
+					if (!isLiteLlmModelInfoPayload(payload)) {
+						// Right status, wrong shape: not a LiteLLM gateway.
+						// Record and keep trying the remaining candidates.
+						failures.push(
+							`${new URL(endpoint).pathname} (${authLabel}): unexpected response shape`,
+						);
+						continue;
 					}
-					return models;
+					return convertLiteLlmModels(payload.data);
 				}
 
 				failures.push(
@@ -658,25 +884,73 @@ type PrivateProviderModelFetcher = (
 	token: string,
 ) => Promise<Record<string, ModelInfo>>;
 
-const PRIVATE_PROVIDER_MODEL_FETCHERS: Record<
-	string,
-	PrivateProviderModelFetcher
-> = {
-	baseten: fetchBasetenPrivateModels,
-	hicap: fetchHicapPrivateModels,
-	litellm: fetchLiteLlmPrivateModels,
-	poolside: fetchPoolsidePrivateModels,
-};
+/**
+ * Capability a provider manifest declares when its model metadata lives on the
+ * customer's own host. Added to the shared capability enum so manifests can
+ * declare it declaratively; it is informational for hosts that do not probe.
+ */
+const ENDPOINT_MODEL_METADATA_CAPABILITY: Llms.CatalogProviderCapability =
+	"endpoint-model-metadata";
+
+/**
+ * Endpoints that expose richer model metadata than the `/v1/models` id list.
+ * A descriptor is *eligibility*, not identity: it says "a provider declaring
+ * this capability may answer on these paths", and every response is still
+ * validated by shape before anything is trusted.
+ *
+ * The opt-in is deliberate. LiteLLM's `/model/info` sits behind the same API
+ * key as inference, so blanket-probing every OpenAI-compatible provider would
+ * send credentialed metadata requests to unrelated shared services
+ * (OpenRouter, Requesty) on every start. Providers with their own dedicated
+ * endpoints opt in directly; the generic OpenAI-compatible provider opts in
+ * through its model entry, so a self-hosted LiteLLM behind
+ * `openai-compatible` gets metadata without naming the gateway here.
+ */
+interface PrivateModelEndpoint {
+	/** Owner provider id, when the endpoint belongs to a single named provider. */
+	providerId?: string;
+	/** Manifest capability that opts a provider into this probe. */
+	capability?: string;
+	fetch: PrivateProviderModelFetcher;
+}
+
+const PRIVATE_MODEL_ENDPOINTS: readonly PrivateModelEndpoint[] = [
+	{ providerId: "baseten", fetch: fetchBasetenPrivateModels },
+	{ providerId: "hicap", fetch: fetchHicapPrivateModels },
+	{ providerId: "poolside", fetch: fetchPoolsidePrivateModels },
+	{ providerId: "litellm", fetch: fetchLiteLlmPrivateModels },
+	{
+		// Self-hosted gateways (LiteLLM, or anything else serving the same
+		// response shape) reached through the generic OpenAI-compatible slot.
+		capability: ENDPOINT_MODEL_METADATA_CAPABILITY,
+		fetch: fetchLiteLlmPrivateModels,
+	},
+];
+
+function resolvePrivateModelEndpoint(
+	providerId: string,
+): PrivateModelEndpoint | undefined {
+	const manifest = getBuiltInProviderManifest(providerId);
+	const capabilities = manifest?.capabilities ?? [];
+	return PRIVATE_MODEL_ENDPOINTS.find(
+		(endpoint) =>
+			endpoint.providerId === providerId ||
+			(endpoint.capability !== undefined &&
+				capabilities.includes(
+					endpoint.capability as Llms.CatalogProviderCapability,
+				)),
+	);
+}
 
 /**
  * Whether a provider's model catalog comes from the customer's configured
  * endpoint rather than a shared public catalog.
  *
- * Keep this derived from the fetcher registry so host consumers cannot drift
+ * Keep this derived from the endpoint registry so host consumers cannot drift
  * from the providers whose live metadata is endpoint-specific.
  */
 export function isPrivateModelCatalogProvider(providerId: string): boolean {
-	return Object.hasOwn(PRIVATE_PROVIDER_MODEL_FETCHERS, providerId);
+	return resolvePrivateModelEndpoint(providerId) !== undefined;
 }
 
 const PUBLIC_MODELS_CACHE = new Map<
@@ -764,11 +1038,11 @@ async function fetchPrivateProviderModels(
 		return {};
 	}
 
-	const fetcher = PRIVATE_PROVIDER_MODEL_FETCHERS[providerId];
-	if (!fetcher) {
+	const endpoint = resolvePrivateModelEndpoint(providerId);
+	if (!endpoint) {
 		return {};
 	}
-	return fetcher(config, token);
+	return endpoint.fetch(config, token);
 }
 
 function shouldLoadPrivateModels(
@@ -779,7 +1053,13 @@ function shouldLoadPrivateModels(
 	if (!config) {
 		return false;
 	}
-	if (!PRIVATE_PROVIDER_MODEL_FETCHERS[providerId]) {
+	if (!resolvePrivateModelEndpoint(providerId)) {
+		return false;
+	}
+	// Metadata is a convenience, never a precondition: without a configured
+	// base URL there is nowhere to ask, and guessing a default host would let a
+	// probe of the wrong gateway stand in for this provider's limits.
+	if (!config.baseUrl?.trim()) {
 		return false;
 	}
 	if (modelCatalog?.loadPrivateOnAuth === false) {
@@ -956,9 +1236,22 @@ export async function resolveProviderConfig(
 		const liveModels = liveCatalog
 			? resolveCatalogModels(providerId, liveCatalog)
 			: {};
+		// Model metadata is an enhancement, never a precondition. A gateway that
+		// is unreachable, slow, or answers with the wrong shape must leave the
+		// bundled/generated/registry catalog intact rather than failing the
+		// whole resolution — otherwise a broken metadata endpoint would make a
+		// working model disappear. `failOnError` still surfaces the failure to
+		// callers that explicitly want it (the model picker's refresh).
 		const privateModels =
 			config && shouldLoadPrivateModels(providerId, modelCatalog, config)
-				? await getPrivateProviderModels(providerId, modelCatalog, config)
+				? await getPrivateProviderModels(
+						providerId,
+						modelCatalog,
+						config,
+					).catch((error: unknown) => {
+						if (modelCatalog?.failOnError) throw error;
+						return {};
+					})
 				: {};
 		// Live model sources (optionally authenticated) run whenever `modelsSourceUrl` is
 		// registered for the provider — even if the caller didn't pass a
@@ -987,9 +1280,7 @@ export async function resolveProviderConfig(
 					return {};
 				})
 			: {};
-		const registryModels = await Llms.getModelOverridesForProvider(
-			providerId,
-		);
+		const registryModels = await Llms.getModelOverridesForProvider(providerId);
 		const knownModels = await mergeKnownModels(
 			providerId,
 			defaults.knownModels,

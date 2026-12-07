@@ -281,6 +281,11 @@ export const ProviderCapabilitySchema = z.enum([
 	"local-auth",
 	// Recommended as a common provider choice in picker UIs
 	"popular",
+	// The provider's host exposes richer model metadata (limits, capabilities)
+	// than the `/v1/models` id list, e.g. a LiteLLM gateway's `/model/info`.
+	// Consumers may probe the configured endpoint for authoritative limits;
+	// a host that does not implement the probe simply reports nothing.
+	"endpoint-model-metadata",
 ]);
 
 export type ProviderCapability = z.infer<typeof ProviderCapabilitySchema>;

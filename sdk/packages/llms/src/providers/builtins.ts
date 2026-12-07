@@ -814,7 +814,12 @@ const OPENAI_COMPATIBLE_SPEC_OVERRIDES: BuiltinSpecOverride[] = [
 		description: "OpenAI-compatible chat completions endpoint",
 		family: "openai-compatible",
 		popular: 35,
-		capabilities: ["tools"],
+		// `endpoint-model-metadata` opts this provider into the model-metadata
+		// probe (`/model/info`) core performs against the configured base URL,
+		// so self-hosted gateways such as LiteLLM contribute real limits
+		// instead of the generic 128K default. Servers that do not implement
+		// the endpoint simply fail the probe and keep the default.
+		capabilities: ["tools", "endpoint-model-metadata"],
 		defaultModelId: "gpt-4o",
 		apiKeyEnv: ["OPENAI_API_KEY"],
 		defaults: { baseUrl: "https://api.openai.com/v1" },
