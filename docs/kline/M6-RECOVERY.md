@@ -280,6 +280,87 @@ keine Entscheidungs-/Ergebnisliste. Wer danach ohne Zugriff auf
 nicht „was festgestellt wurde/verbleibt" — daher die doppelte Aufarbeitung
 (u. a. erneute M4-Analyse nach „go on").
 
+### 7.1 Extraktions-Stellglied (Code-Nachweis, 2026-12-07)
+
+Der Befund „zu kleines Extraktions-Fenster" ist im Code nachvollziehbar. Die
+Kette, die den Extraktions-Input bestimmt:
+
+1. `kline-compaction.ts` → `resolveSummarizerConfig({ activeProviderConfig, summarizer })`.
+   Wird ein `summarizer` konfiguriert (Provider/Modell für die Extraktion), wird
+   dessen `knownModels`/`modelInfo` aus `summarizer.providerConfig` übernommen —
+   ein **explizit gesetzter Summarizer ohne gepflegte Limits** liefert also
+   keine Grenze.
+2. `resolveProviderMaxInputTokens(summarizerProviderConfig)` fragt in dieser
+   Reihenfolge: `providerConfig.maxInputTokens` → `modelInfo.maxInputTokens` →
+   `knownModels[modelId]`. Findet es nichts, greift `?? MIN_KLINE_INPUT_TOKENS`.
+3. `MIN_KLINE_INPUT_TOKENS = 1_024` ist ein **Floor, kein Ziel**: er verhindert
+   einen leeren Prompt, begrenzt aber nichts nach oben.
+4. `availableInputTokens = max(MIN_KLINE_INPUT_TOKENS, summarizerInputLimit - promptOverheadTokens)`.
+   Bei **fehlender** Summarizer-Grenze ist `summarizerInputLimit = 1_024`,
+   der Overhead (`KLINE_SYSTEM_PROMPT + topicIndex + recentEntries`) frisst
+   diesen Wert auf, und `availableInputTokens` bleibt bei **1.024**.
+5. `buildBudgetProjection({ targetTokens: availableInputTokens, ... })` bzw. als
+   Fallback `fitMessagesToTokenBudget(newMessagesToFold, availableInputTokens, ...)`
+   schneidet die Fold-Menge auf genau dieses Budget — **behalten werden die
+   neuesten** Nachrichten, die noch hineinpassen (ältere sind im
+   `kline/original/…jsonl` archiviert, gehen also nicht dauerhaft verloren).
+
+**Das erklärt die gemessenen `extractionInputTokens: 1.279` fast exakt:** der Wert
+kommt aus dem `usage`-Rückgabewert des Extractor-Interface, und der Default-
+Extractor (`createDefaultKlineExtractor`) setzt dort
+`inputTokens: estimateTokens(prompt.length)` — System-Prompt + Topic-Index +
+Recent-Entries + der auf das Budget geschnittene Fold-View. 1.279 Tokens ≈ 1.024
+Budget + Overhead. Es ist **kein** vom Provider gemeldeter Usage-Wert, sondern
+eine lokale Schätzung der Prompt-Größe. Die Extraktion sah also faktisch nur
+~1 KB der 1.283 zu foldenden Nachrichten, deren Masse laut
+`originalChars` 1,5 Mio. Tokens (geschätzt) entsprach.
+
+Nachprüfbar mit:
+`git -C . grep -n 'MIN_KLINE_INPUT_TOKENS\\|availableInputTokens\\|inputTokens: estimateTokens' -- sdk/packages/core/src/extensions/context/kline-compaction.ts`
+
+**Ursache, präzise:** nicht die Compaction-Logik, sondern **ein fehlendes
+Limit am Summarizer-Modell**. Ist die Summarizer-Grenze bekannt (z. B. weil
+derselbe Provider mit `knownModels`/`maxInputTokens` genutzt wird — ab M7 via
+LiteLLM-`/model/info`), wächst das Extraktions-Fenster auf
+`summarizerInputLimit - promptOverheadTokens` und die Extraktion sieht Größen-
+ordnungen mehr Material. Der 1.024-Floor ist damit unkritisch; er wird nur
+dann zum de-facto-Deckel, wenn die Grenze unbekannt ist.
+
+**Offene Frage, ehrlich benannt:** Das gemessene `tokensBefore: 1.527.474` gegen
+einen `context_window: 262.144` zeigt, dass in dieser Sitzung die Token-Buch-
+haltung **nicht** gegen eine Window-Grenze normalisiert war (offenbar die
+kumulierte Transkript-Masse über mehrere Segmente, nicht ein einzelner Request).
+Diese Größe ist nicht als einzelner Request plausibel; sie ist als
+*kumulative* Zahl über die Fold-Einheit zu lesen. Eine Aussage „die Session lief
+1,5 Mio. Tokens in einem Request" wäre aus den Metriken **nicht** belegt und
+wird hier nicht behauptet.
+
+**Konsequenz für M7 (kein Architektur-Eingriff):** Der Fix ist nicht „zweite
+Memory-Architektur", sondern sicherzustellen, dass
+`resolveProviderMaxInputTokens(summarizerProviderConfig)` auch für den
+Summarizer einen **verifizierten** Wert liefert. Genau dafür sorgt Phase 1:
+Die LiteLLM-Metadaten fließen über `knownModels` in denselben Resolver, ohne
+dass `kline-compaction.ts` angepasst werden muss. Kein Code in dieser
+Untersuchung geändert.
+
+**Messung des Stellglieds** (`resolveProviderMaxInputTokens` direkt aufgerufen,
+Overhead 255 Tokens angenommen):
+
+| Summarizer-Konfiguration | `summarizerInputLimit` | `availableInputTokens` |
+|---|---|---|
+| kein Limit bekannt (M6-Fall) | 1.024 | **1.024** |
+| LiteLLM-Metadaten in `knownModels` (`maxInputTokens: 240_000`) | 240.000 | **239.745** |
+| explizit `maxInputTokens: 180_000` | 180.000 | **179.745** |
+
+Das Fenster wächst um **~234×**, sobald eine verifizierte Grenze vorhanden ist —
+und exakt dieser Weg wird durch Phase 1 befüllt. Der `MIN`-Floor bleibt als
+Schutz für den Fall „gar keine Information" erhalten.
+
+**Nicht** angefasst (bewusst): `MIN_KLINE_INPUT_TOKENS`, die Fold-Auswahl-
+Reihenfolge, das Archivformat, die `SYSTEM_NOTICE`-Struktur. Eine Erweiterung
+der `SYSTEM_NOTICE` um verbleibende Entscheidungen/Nächste-Schritte ist eine
+eigene, separat abzuwägende Änderung (hier nur als Option notiert).
+
 ---
 
 ## 8. Persistierte Verweise (für die Fortsetzung)
