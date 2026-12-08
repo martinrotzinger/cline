@@ -163,6 +163,45 @@ describe("createDelegationTurnComposer — mode always", () => {
 		expect(plan.prompt).toContain("[delegation:always]");
 		expect(plan.prompt.endsWith("what does that setting do?")).toBe(true);
 	});
+
+	// M7.1 regression: a runtime whose spawn service is unavailable (or that
+	// never gained one) must NOT look like a successful delegation. The REAL
+	// CLI worker pipeline is used here — no injected stub — so this covers the
+	// exact `spawned: false, reason: "unavailable"` mapping.
+	it("never presents an unavailable worker as a delegated result", async () => {
+		await setMode("always");
+		const composer = createDelegationTurnComposer({
+			sessionRuntime: {
+				getActiveSessionId: () => "sess-1",
+				listSubAgents: async () => [],
+				spawnDelegatedWorker: async () => ({
+					spawned: false as const,
+					reason: "unavailable" as const,
+				}),
+				sendToSubAgent: async () => ({ delivered: false }),
+				readSubAgentConversation: async () => [],
+			},
+		});
+		const status = vi.fn();
+		const plan = await composer.compose({
+			userText: "Fix the flaky checkout test",
+			onStatus: status,
+		});
+
+		expect(plan.kind).toBe("prompt");
+		if (plan.kind !== "prompt") return;
+		// No synthesized worker result: the composed envelope (the only place
+		// a delegation is presented as executed) is absent, and the request
+		// carries the partial-change caution instead of a clean slate.
+		expect(plan.prompt).not.toContain("<worker_result>");
+		expect(plan.prompt).not.toContain("mode=always — this request was routed");
+		expect(plan.prompt).toContain("may have made partial changes");
+		// The raw request still runs, and the downgrade is visible.
+		expect(plan.prompt).toContain("Fix the flaky checkout test");
+		expect(status).toHaveBeenCalledWith(
+			expect.stringContaining("handling directly"),
+		);
+	});
 });
 
 describe("createDelegationTurnComposer — worker reuse and failure fallback", () => {

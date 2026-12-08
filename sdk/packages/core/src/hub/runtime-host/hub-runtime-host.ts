@@ -1,3 +1,4 @@
+import type * as LlmsProviders from "@cline/llms";
 import { resolveProviderRequestHeaders } from "@cline/llms";
 import type {
 	AgentEvent,
@@ -51,6 +52,12 @@ import type {
 	SessionUsageSummary,
 	StartSessionInput,
 	StartSessionResult,
+	SubAgentInfo,
+	SubAgentsAbortResult,
+	SubAgentsMemorySnapshot,
+	SubAgentsSendResult,
+	SubAgentsServiceApi,
+	SubAgentsSpawnResult,
 } from "../../runtime/host/runtime-host";
 import { isSessionNotFoundError } from "../../runtime/host/runtime-host";
 import { RuntimeHostEventBus } from "../../runtime/host/runtime-host-support";
@@ -86,11 +93,13 @@ import type {
 import type { SessionRecord } from "../../types/sessions";
 import {
 	type HubClientOptions,
+	HubCommandError,
 	isHubCommandTimeoutError,
 	NodeHubClient,
 	restartLocalHubIfIdleAfterStartupTimeout,
 } from "../client";
 import { createHubPluginCommandsApi } from "../client/plugin-commands";
+import { parseHubSpawnOutput } from "../server/handlers/subagent-handlers";
 
 function toJsonRecord(
 	value: Record<string, unknown> | undefined,
@@ -753,6 +762,13 @@ function buildManifestFromSnapshot(
 export class HubRuntimeHost implements RuntimeHost {
 	public runtimeAddress: string;
 	public readonly pendingPrompts: PendingPromptsServiceApi;
+	/**
+	 * M7.1: sub-agent control over the hub protocol. Every operation is a hub
+	 * command answered by the daemon's own `LocalRuntimeHost.subAgents`
+	 * service — there is no second subagent implementation and no second
+	 * worker runtime on the client side.
+	 */
+	public readonly subAgents: SubAgentsServiceApi;
 	public readonly pluginCommands: PluginCommandsApi;
 	private client: NodeHubClient;
 	private readonly clientOptions: Omit<HubClientOptions, "url">;
@@ -795,6 +811,16 @@ export class HubRuntimeHost implements RuntimeHost {
 			list: (input) => this.requestPendingPromptsList(input),
 			update: (input) => this.requestPendingPromptUpdate(input),
 			delete: (input) => this.requestPendingPromptDelete(input),
+		};
+		this.subAgents = {
+			list: (input) => this.requestSubAgentsList(input.sessionId),
+			send: (input) => this.requestSubAgentsSend(input),
+			abort: (input) => this.requestSubAgentsAbort(input),
+			readConversation: (input) =>
+				this.requestSubAgentsConversation(input.sessionId, input.subAgentId),
+			readMemory: (input) =>
+				this.requestSubAgentsMemory(input.sessionId, input.subAgentId),
+			spawn: (input) => this.requestSubAgentsSpawn(input),
 		};
 		this.client = this.createClient(options.url);
 		this.pluginCommands = createHubPluginCommandsApi({
@@ -1267,6 +1293,143 @@ export class HubRuntimeHost implements RuntimeHost {
 				: [],
 			prompt: reply.payload?.prompt as SessionPendingPrompt | undefined,
 			removed: reply.payload?.removed === true,
+		};
+	}
+
+	private async requestSubAgentsList(
+		sessionId: string,
+	): Promise<SubAgentInfo[]> {
+		this.ensureSessionSubscription(sessionId);
+		const reply = await this.client.command(
+			"session.subagents.list",
+			{ sessionId },
+			sessionId,
+		);
+		return Array.isArray(reply.payload?.subAgents)
+			? (reply.payload.subAgents as SubAgentInfo[])
+			: [];
+	}
+
+	private async requestSubAgentsSend(input: {
+		sessionId: string;
+		subAgentId: string;
+		text: string;
+	}): Promise<SubAgentsSendResult> {
+		this.ensureSessionSubscription(input.sessionId);
+		const reply = await this.client.command(
+			"session.subagents.send",
+			{ ...input },
+			input.sessionId,
+		);
+		// A missing flag is a drop, never an accidental success.
+		return { delivered: reply.payload?.delivered === true };
+	}
+
+	private async requestSubAgentsAbort(input: {
+		sessionId: string;
+		subAgentId: string;
+		reason?: string;
+	}): Promise<SubAgentsAbortResult> {
+		this.ensureSessionSubscription(input.sessionId);
+		const reply = await this.client.command(
+			"session.subagents.abort",
+			{ ...input },
+			input.sessionId,
+		);
+		return { aborted: reply.payload?.aborted === true };
+	}
+
+	private async requestSubAgentsConversation(
+		sessionId: string,
+		subAgentId: string,
+	): Promise<LlmsProviders.MessageWithMetadata[]> {
+		this.ensureSessionSubscription(sessionId);
+		const reply = await this.client.command(
+			"session.subagents.conversation",
+			{ sessionId, subAgentId },
+			sessionId,
+		);
+		return Array.isArray(reply.payload?.messages)
+			? (reply.payload.messages as LlmsProviders.MessageWithMetadata[])
+			: [];
+	}
+
+	private async requestSubAgentsMemory(
+		sessionId: string,
+		subAgentId: string,
+	): Promise<SubAgentsMemorySnapshot> {
+		this.ensureSessionSubscription(sessionId);
+		const reply = await this.client.command(
+			"session.subagents.memory",
+			{ sessionId, subAgentId },
+			sessionId,
+		);
+		const memory = reply.payload?.memory;
+		if (memory && typeof memory === "object" && !Array.isArray(memory)) {
+			return memory as unknown as SubAgentsMemorySnapshot;
+		}
+		return { topicIndex: "", activeContext: "", packageRefs: [] };
+	}
+
+	/**
+	 * Orchestration-level worker start over the hub (M4 delegation). The
+	 * daemon runs the session's own spawn pipeline; the result envelope comes
+	 * back untruncated.
+	 *
+	 * Cancellation: the daemon runs the spawn under its own controller and the
+	 * client cannot push an `AbortSignal` through the socket. A signal aborted
+	 * before dispatch therefore reports `unavailable` — never a made-up
+	 * success — and an in-flight spawn is cancelled by addressing the worker
+	 * through `session.subagents.abort`.
+	 */
+	private async requestSubAgentsSpawn(input: {
+		sessionId: string;
+		task: string;
+		systemPrompt?: string;
+		signal?: AbortSignal;
+	}): Promise<SubAgentsSpawnResult> {
+		if (input.signal?.aborted) {
+			return { spawned: false, reason: "unavailable" };
+		}
+		this.ensureSessionSubscription(input.sessionId);
+		let reply: Awaited<ReturnType<NodeHubClient["command"]>>;
+		try {
+			reply = await this.client.command(
+				"session.subagents.spawn",
+				{
+					sessionId: input.sessionId,
+					task: input.task,
+					...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
+				},
+				input.sessionId,
+				// A worker run is unbounded by design (M3: no result budget);
+				// the hub's default command timeout would cut it short.
+				{ timeoutMs: null },
+			);
+		} catch (error) {
+			if (error instanceof HubCommandError) {
+				// The daemon reported the failure explicitly (or the worker was
+				// cancelled): surface it as a failed spawn, not as a transport
+				// problem the orchestrator would misread.
+				return {
+					spawned: false,
+					reason: "failed",
+					error: new Error(error.message),
+				};
+			}
+			throw error;
+		}
+		if (reply.payload?.spawned === true) {
+			return {
+				spawned: true,
+				output: parseHubSpawnOutput(
+					reply.payload.output as Record<string, unknown> | undefined,
+				),
+			};
+		}
+		return {
+			spawned: false,
+			reason: reply.payload?.reason === "failed" ? "failed" : "unavailable",
 		};
 	}
 

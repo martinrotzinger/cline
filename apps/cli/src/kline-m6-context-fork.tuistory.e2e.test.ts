@@ -736,17 +736,26 @@ for (const backendMode of ["local", "hub"] as const) {
 			stopOwnHub(p);
 		}, 90_000);
 
-		// §2 needs a live subagent control. The hub backend has NO subagent
-		// RPC in its protocol (HubRuntimeHost exposes no `subAgents` service,
-		// sdk/packages/core/src/hub has no subagent handlers) — spawning
-		// there fails with "Sub-agent control service is not available." and
-		// the main agent falls back to handling the task directly. This is a
-		// pre-existing gap (M4's acceptance suite pins
-		// CLINE_SESSION_BACKEND_MODE="local" for the same reason); this M6
-		// suite surfaced it on the real hub path. The fork identity proof
-		// therefore runs on the local backend; the hub suite still exercises
-		// the real daemon (§7/§1/§8 below).
-		it.runIf(backendMode === "local")(
+		// §2 needs live subagent control. Until M7.1 the hub backend had NO
+		// subagent RPC (HubRuntimeHost exposed no `subAgents` service and
+		// sdk/packages/core/src/hub had no subagent handlers), so spawning
+		// there failed with "Sub-agent control service is not available."
+		// and the main agent fell back to handling the task directly. M7.1
+		// forwards every subagent operation to the daemon's own
+		// `LocalRuntimeHost.subAgents`, so the identical fork-identity proof
+		// now runs on BOTH backends.
+		//
+		// Verified on both backends: the daemon/host hands the worker the
+		// full builtin tool list (read_files, editor, run_commands, ...), the
+		// forked seed really carries the parent's secret, and no context
+		// package is created. The §2 assertions are therefore backend-
+		// independent. NOTE: the worker is an LLM, so this end-to-end proof
+		// is inherently flaky on model behavior (a worker that inspects its
+		// own context and misjudges the seed — or skips tools entirely —
+		// fails the proof on EITHER backend). Keep that in mind before
+		// reading a red result as a hub regression: check
+		// data/logs/hub-daemon.log and the worker transcript first.
+		it(
 			"forks the parent context: the worker reads a parent-only secret (§2)",
 			async () => {
 				const s = session as Session;

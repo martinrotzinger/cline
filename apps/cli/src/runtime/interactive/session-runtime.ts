@@ -252,8 +252,9 @@ export function createInteractiveSessionRuntime(input: {
 		if (!manager || !sessionId) {
 			throw new Error("No active session.");
 		}
-		// `subAgents` only exists on the local runtime host; on the hub backend
-		// this throws and callers degrade gracefully.
+		// Both hosts provide `subAgents` (M7.1): the local runtime host runs
+		// the session's own registry, the hub host forwards to the daemon.
+		// If a session went away mid-call, callers degrade gracefully.
 		return {
 			sessionId,
 			service: manager.subAgents,
@@ -1266,10 +1267,11 @@ export function createInteractiveSessionRuntime(input: {
 	/**
 	 * Orchestration-level worker start (M4 delegation): runs the session's
 	 * own spawn pipeline (M3.3 context preparation → isolated worker →
-	 * result envelope) without a model tool call, via the local runtime
-	 * host's `subAgents.spawn`. Degrades to `unavailable` on hub backends or
-	 * when the session is gone — callers fall back to a direct main-agent
-	 * turn. The result envelope passes through untruncated.
+	 * result envelope) without a model tool call, via the runtime host's
+	 * `subAgents.spawn` (local host runs it in-process, hub host forwards it
+	 * to the daemon — M7.1). Degrades to `unavailable` when the session is
+	 * gone or the host has no spawn pipeline — callers never treat that as a
+	 * successful delegation. The result envelope passes through untruncated.
 	 */
 	const spawnDelegatedWorker = async (input: {
 		task: string;

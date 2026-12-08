@@ -33,6 +33,18 @@ vi.mock("../client", () => ({
 		getClientId = getClientIdMock;
 		getUrl = () => this.url;
 	},
+	// Real error class: the host maps `instanceof HubCommandError` back to a
+	// failed (never successful) spawn result, so the mock must expose it.
+	HubCommandError: class HubCommandError extends Error {
+		constructor(
+			readonly command: string,
+			readonly code: string | undefined,
+			message: string,
+		) {
+			super(message);
+			this.name = "HubCommandError";
+		}
+	},
 	isHubCommandTimeoutError: (
 		error: unknown,
 		command?: string,
@@ -2193,5 +2205,205 @@ describe("HubRuntimeHost MCP Apps commands", () => {
 				toolName: "summarize",
 			}),
 		).rejects.toThrow("cannot be called by an app");
+	});
+});
+
+describe("HubRuntimeHost subagent control (M7.1)", () => {
+	beforeEach(() => {
+		commandMock.mockReset();
+		subscribeMock.mockReturnValue(() => {});
+	});
+
+	it("exposes subAgents so ClineCore never reports it missing", async () => {
+		// Guard against regressing the M7.1 root cause: `ClineCore` throws
+		// "Sub-agent control service is not available." when the host has no
+		// `subAgents` service. The hub host must always provide one.
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+		expect(host.subAgents).toBeDefined();
+		expect(typeof host.subAgents.list).toBe("function");
+		expect(typeof host.subAgents.send).toBe("function");
+		expect(typeof host.subAgents.abort).toBe("function");
+		expect(typeof host.subAgents.readConversation).toBe("function");
+		expect(typeof host.subAgents.readMemory).toBe("function");
+		expect(typeof host.subAgents.spawn).toBe("function");
+	});
+
+	it("lists subagents through a session-scoped hub command", async () => {
+		const infos = [
+			{
+				subAgentId: "sub-1",
+				conversationId: "conv-1",
+				parentAgentId: "parent",
+				role: "worker",
+				task: "do work",
+				running: true,
+			},
+		];
+		commandMock.mockResolvedValue({ ok: true, payload: { subAgents: infos } });
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+
+		await expect(host.subAgents.list({ sessionId: "sess-1" })).resolves.toEqual(
+			infos,
+		);
+		expect(commandMock).toHaveBeenCalledWith(
+			"session.subagents.list",
+			{ sessionId: "sess-1" },
+			"sess-1",
+		);
+	});
+
+	it("routes send/abort/conversation/memory to their commands", async () => {
+		commandMock
+			.mockResolvedValueOnce({ ok: true, payload: { delivered: true } })
+			.mockResolvedValueOnce({ ok: true, payload: { aborted: true } })
+			.mockResolvedValueOnce({
+				ok: true,
+				payload: { messages: [{ role: "assistant", content: "report" }] },
+			})
+			.mockResolvedValueOnce({
+				ok: true,
+				payload: {
+					memory: {
+						topicIndex: "#",
+						activeContext: "ctx",
+						packageRefs: [],
+					},
+				},
+			});
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+
+		await expect(
+			host.subAgents.send({
+				sessionId: "sess-1",
+				subAgentId: "sub-1",
+				text: "hi",
+			}),
+		).resolves.toEqual({ delivered: true });
+		await expect(
+			host.subAgents.abort({ sessionId: "sess-1", subAgentId: "sub-1" }),
+		).resolves.toEqual({ aborted: true });
+		await expect(
+			host.subAgents.readConversation({
+				sessionId: "sess-1",
+				subAgentId: "sub-1",
+			}),
+		).resolves.toEqual([{ role: "assistant", content: "report" }]);
+		await expect(
+			host.subAgents.readMemory({ sessionId: "sess-1", subAgentId: "sub-1" }),
+		).resolves.toMatchObject({ activeContext: "ctx" });
+
+		expect(commandMock.mock.calls.map((call) => call[0])).toEqual([
+			"session.subagents.send",
+			"session.subagents.abort",
+			"session.subagents.conversation",
+			"session.subagents.memory",
+		]);
+	});
+
+	it("never turns a missing flag into a success", async () => {
+		commandMock
+			.mockResolvedValueOnce({ ok: true, payload: {} })
+			.mockResolvedValueOnce({ ok: true, payload: {} });
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+
+		await expect(
+			host.subAgents.send({ sessionId: "s", subAgentId: "a", text: "x" }),
+		).resolves.toEqual({ delivered: false });
+		await expect(
+			host.subAgents.abort({ sessionId: "s", subAgentId: "a" }),
+		).resolves.toEqual({ aborted: false });
+	});
+
+	it("spawns a worker with an unbounded command timeout and parses the result", async () => {
+		const output = {
+			text: "worker report",
+			iterations: 2,
+			finishReason: "completed",
+			usage: { inputTokens: 3, outputTokens: 4 },
+			contextStrategy: {
+				requested: "fork",
+				used: "fork",
+				warnings: [
+					"fork: seeded 82/82 parent messages (no compaction projection)",
+				],
+			},
+		};
+		commandMock.mockResolvedValue({
+			ok: true,
+			payload: { spawned: true, output },
+		});
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+
+		const result = await host.subAgents.spawn?.({
+			sessionId: "sess-1",
+			task: "count files",
+		});
+
+		expect(result).toMatchObject({ spawned: true });
+		if (!result || !result.spawned) throw new Error("expected a spawn");
+		expect(result.output.text).toBe("worker report");
+		expect(result.output.contextStrategy?.used).toBe("fork");
+		expect(commandMock).toHaveBeenCalledWith(
+			"session.subagents.spawn",
+			{ sessionId: "sess-1", task: "count files" },
+			"sess-1",
+			{ timeoutMs: null },
+		);
+	});
+
+	it("maps a hub-reported spawn failure to `failed`, not a success", async () => {
+		const { HubCommandError } = await import("../client");
+		commandMock.mockRejectedValue(
+			new HubCommandError(
+				"session.subagents.spawn",
+				"subagent_spawn_failed",
+				"provider exploded",
+			),
+		);
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+
+		const result = await host.subAgents.spawn?.({
+			sessionId: "sess-1",
+			task: "count files",
+		});
+
+		expect(result).toMatchObject({ spawned: false, reason: "failed" });
+		if (!result || result.spawned) throw new Error("expected a failure");
+		expect(String(result.error)).toContain("provider exploded");
+	});
+
+	it("reports `unavailable` (and dispatches nothing) when already aborted", async () => {
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+		const controller = new AbortController();
+		controller.abort();
+
+		await expect(
+			host.subAgents.spawn?.({
+				sessionId: "sess-1",
+				task: "count files",
+				signal: controller.signal,
+			}),
+		).resolves.toEqual({ spawned: false, reason: "unavailable" });
+		expect(commandMock).not.toHaveBeenCalled();
+	});
+
+	it("propagates `unavailable` from a hub without a spawn pipeline", async () => {
+		commandMock.mockResolvedValue({
+			ok: true,
+			payload: { spawned: false, reason: "unavailable" },
+		});
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+
+		await expect(
+			host.subAgents.spawn?.({ sessionId: "sess-1", task: "x" }),
+		).resolves.toEqual({ spawned: false, reason: "unavailable" });
 	});
 });

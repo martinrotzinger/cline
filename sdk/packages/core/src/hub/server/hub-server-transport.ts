@@ -124,6 +124,14 @@ import {
 	handleSessionUpdateConnection,
 	handleSessionUpdatePendingPrompt,
 } from "./handlers/session-handlers";
+import {
+	handleSessionSubAgentsAbort,
+	handleSessionSubAgentsConversation,
+	handleSessionSubAgentsList,
+	handleSessionSubAgentsMemory,
+	handleSessionSubAgentsSend,
+	handleSessionSubAgentsSpawn,
+} from "./handlers/subagent-handlers";
 import { HubEventLogStore } from "./hub-event-log";
 import { HubRunQueue } from "./hub-run-queue";
 import { eventNameForScheduleCommand } from "./hub-schedule-events";
@@ -1100,6 +1108,18 @@ export class HubServerTransport implements NativeHubTransport {
 				return await handleSessionUpdatePendingPrompt(this.ctx, envelope);
 			case "session.remove_pending_prompt":
 				return await handleSessionRemovePendingPrompt(this.ctx, envelope);
+			case "session.subagents.list":
+				return await handleSessionSubAgentsList(this.ctx, envelope);
+			case "session.subagents.send":
+				return await handleSessionSubAgentsSend(this.ctx, envelope);
+			case "session.subagents.abort":
+				return await handleSessionSubAgentsAbort(this.ctx, envelope);
+			case "session.subagents.conversation":
+				return await handleSessionSubAgentsConversation(this.ctx, envelope);
+			case "session.subagents.memory":
+				return await handleSessionSubAgentsMemory(this.ctx, envelope);
+			case "session.subagents.spawn":
+				return await handleSessionSubAgentsSpawn(this.ctx, envelope);
 			case "session.delete":
 				return await handleSessionDelete(this.ctx, envelope);
 			case "session.hook":

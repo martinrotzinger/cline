@@ -18,6 +18,7 @@ import type {
 	RuntimeHost,
 	SessionConnectionRuntimeService,
 	SessionUsageRuntimeService,
+	SubAgentsRuntimeService,
 } from "../../../runtime/host/runtime-host";
 import type { SessionHistorySearchService } from "../../../session/search";
 import {
@@ -95,7 +96,8 @@ export interface HubTransportContext {
 				PendingPromptsRuntimeService &
 				SessionUsageRuntimeService &
 				SessionConnectionRuntimeService &
-				McpAppsRuntimeService
+				McpAppsRuntimeService &
+				SubAgentsRuntimeService
 		>;
 	/**
 	 * While draining, new mutating work (session.create, run.*) is refused
