@@ -189,7 +189,10 @@ describe("createSpawnAgentTool", () => {
 		};
 		expect(outputEnvelope).toMatchObject({
 			summary: "sub-agent result",
-			status: "incomplete", // mock finishReason "completed" is not a model finish reason
+			// M7.2: the runtime's own finish reason is the authority here. A
+			// normally finished run ("completed") must not be reported as
+			// "incomplete" — that mismatch is what this test used to encode.
+			status: "completed",
 		});
 		expect(output).toMatchObject({
 			iterations: 2,

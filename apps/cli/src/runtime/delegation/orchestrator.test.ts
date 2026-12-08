@@ -317,3 +317,67 @@ describe("createDelegationTurnComposer — worker reuse and failure fallback", (
 		expect(imagePlan.prompt).toContain("[delegation:always]");
 	});
 });
+
+/**
+ * M7.2: the main agent composes its answer from `<worker_result>`, so the
+ * envelope's status must arrive there verbatim. A worker that finished normally
+ * must read as `completed`; a partial or failed task must stay visible.
+ */
+describe("worker result envelope reaches the main agent intact (M7.2)", () => {
+	const composeWithEnvelope = async (status: string) => {
+		const envelope = {
+			status,
+			completion: status === "completed" ? "partial" : status,
+			summary: "findings…",
+			artifacts: [],
+			knowledge: [],
+			open_questions: ["is the migration finished?"],
+			hasOpenQuestions: true,
+			truncated: false,
+			warnings: [],
+		};
+		const pipeline = makePipeline({
+			spawnWorker: vi.fn<DelegationWorkerPipeline["spawnWorker"]>(
+				async () => ({
+					workerText: JSON.stringify(envelope),
+					finishReason:
+						status === "completed" ? "completed" : status === "failed" ? "error" : "max_iterations",
+				}),
+			),
+		});
+		await setMode("always");
+		const plan = await makeComposer(pipeline).compose({
+			userText: "migrate the module",
+		});
+		expect(plan.kind).toBe("prompt");
+		if (plan.kind !== "prompt") throw new Error("expected a prompt plan");
+		return plan.prompt;
+	};
+
+	it("hands a completed run to the parent without a failure note", async () => {
+		const prompt = await composeWithEnvelope("completed");
+		expect(prompt).toContain("<worker_result>");
+		const embedded = JSON.parse(
+			prompt.split("<worker_result>")[1]?.split("</worker_result>")[0] ?? "{}",
+		) as { status: string; hasOpenQuestions: boolean };
+		expect(embedded.status).toBe("completed");
+		// Open questions survive even for a completed run.
+		expect(embedded.hasOpenQuestions).toBe(true);
+		// A clean run must not be annotated as failed.
+		expect(prompt).not.toContain("Worker finish reason:");
+	});
+
+	it("keeps a partial/incomplete run flagged for the parent", async () => {
+		const prompt = await composeWithEnvelope("incomplete");
+		const embedded = JSON.parse(
+			prompt.split("<worker_result>")[1]?.split("</worker_result>")[0] ?? "{}",
+		) as { status: string };
+		expect(embedded.status).toBe("incomplete");
+		expect(prompt).toContain("Worker finish reason: max_iterations");
+	});
+
+	it("keeps a failed run flagged for the parent", async () => {
+		const prompt = await composeWithEnvelope("failed");
+		expect(prompt).toContain("Worker finish reason: error");
+	});
+});

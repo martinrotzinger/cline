@@ -21,6 +21,7 @@ import {
 	buildSubAgentResultEnvelope,
 	envelopeStatusFromFinishReason,
 	extractOpenQuestions,
+	parseCompletionClaim,
 	subagentRunTruncated,
 } from "./subagent-result";
 
@@ -86,11 +87,32 @@ describe("SubAgentResultEnvelope (M3: no artificial limits)", () => {
 		expect(subagentRunTruncated(undefined)).toBe(false);
 	});
 
-	it("maps finish reasons to envelope status", () => {
-		expect(envelopeStatusFromFinishReason("stop")).toBe("completed");
+	it("maps the runtime's finish reasons to run status", () => {
+		// M7.2: the runtime's AgentFinishReason vocabulary, not the provider's.
+		// A normal finish must read as success; a limit must not.
+		expect(envelopeStatusFromFinishReason("completed")).toBe("completed");
+		expect(envelopeStatusFromFinishReason("max_iterations")).toBe(
+			"incomplete",
+		);
+		expect(envelopeStatusFromFinishReason("mistake_limit")).toBe(
+			"incomplete",
+		);
 		expect(envelopeStatusFromFinishReason("aborted")).toBe("failed");
+		expect(envelopeStatusFromFinishReason("error")).toBe("failed");
+	});
+
+	it("keeps the conservative reading for raw provider finish reasons", () => {
+		// Callers that still hand in a model-level reason must not have it read
+		// as success, and must not lose the old interpretation either.
+		expect(envelopeStatusFromFinishReason("stop")).toBe("completed");
 		expect(envelopeStatusFromFinishReason("max-tokens")).toBe("incomplete");
+		expect(envelopeStatusFromFinishReason("tool-calls")).toBe("incomplete");
+		expect(envelopeStatusFromFinishReason("content-filter")).toBe("failed");
 		expect(envelopeStatusFromFinishReason(undefined)).toBe("incomplete");
+		// Unknown vocabulary is not evidence of success.
+		expect(envelopeStatusFromFinishReason("something-new")).toBe(
+			"incomplete",
+		);
 	});
 
 	it("collects every OPEN QUESTION marker, uncut", () => {
@@ -318,5 +340,109 @@ describe("consolidateSubAgentResult (M3: preserve the details)", () => {
 		expect(outcome.ok).toBe(false);
 		expect(outcome.artifactRef).toBeUndefined();
 		expect(outcome.warning).toContain("empty");
+	});
+});
+/**
+ * M7.2: `status` (technical run outcome) and `completion` (self-declared task
+ * completion) are separate facts. Before this change every normally finished
+ * run was reported as `incomplete` because the mapper was written against the
+ * provider's finish-reason vocabulary instead of the runtime's.
+ */
+describe("SubAgentResultEnvelope status semantics (M7.2)", () => {
+	it("reports a normally finished worker as completed", async () => {
+		const { envelope } = await buildSubAgentResultEnvelope({
+			task: "investigate",
+			resultText: "completed\nRoot cause found.",
+			finishReason: "completed",
+		});
+		expect(envelope.status).toBe("completed");
+		expect(envelope.completion).toBe("completed");
+		expect(envelope.truncated).toBe(false);
+		expect(envelope.warnings).toEqual([]);
+	});
+
+	it("keeps open questions without degrading the run status", async () => {
+		// A finished run may legitimately leave follow-ups; that is a fact about
+		// the task, not evidence that the run was cut off.
+		const { envelope } = await buildSubAgentResultEnvelope({
+			task: "investigate",
+			resultText: [
+				"completed",
+				"Found the cause.",
+				"OPEN QUESTIONS: which driver version is deployed?",
+			].join("\n"),
+			finishReason: "completed",
+		});
+		expect(envelope.status).toBe("completed");
+		expect(envelope.completion).toBe("completed");
+		expect(envelope.hasOpenQuestions).toBe(true);
+		expect(envelope.open_questions).toEqual([
+			"which driver version is deployed?",
+		]);
+	});
+
+	it("reports a partially done task as a completed run with partial completion", async () => {
+		const { envelope } = await buildSubAgentResultEnvelope({
+			task: "migrate two modules",
+			resultText: [
+				"partial — module A migrated, module B blocked",
+				"OPEN QUESTION: is module B still owned by another team?",
+			].join("\n"),
+			finishReason: "completed",
+		});
+		// The run itself ended cleanly...
+		expect(envelope.status).toBe("completed");
+		// ...but the task is not done, and the parent is told so explicitly.
+		expect(envelope.completion).toBe("partial");
+		expect(envelope.hasOpenQuestions).toBe(true);
+		expect(envelope.warnings.join(" ")).toContain("reports its task as partial");
+	});
+
+	it("reports a cancelled run as failed regardless of the report", async () => {
+		const { envelope } = await buildSubAgentResultEnvelope({
+			task: "long job",
+			resultText: "completed\nI was almost done.",
+			finishReason: "aborted",
+		});
+		expect(envelope.status).toBe("failed");
+		// A worker cannot talk itself into success after cancellation.
+		expect(envelope.warnings.join(" ")).toContain("stopped by the runtime");
+	});
+
+	it("reports a technical error as failed", async () => {
+		const { envelope } = await buildSubAgentResultEnvelope({
+			task: "job",
+			resultText: "failed\nProvider rejected the request.",
+			finishReason: "error",
+		});
+		expect(envelope.status).toBe("failed");
+		expect(envelope.completion).toBe("failed");
+	});
+
+	it("reports a limit-stopped run as incomplete and flags the cut-off", async () => {
+		const { envelope } = await buildSubAgentResultEnvelope({
+			task: "job",
+			resultText: "completed\nReport body.",
+			finishReason: "max-tokens",
+		});
+		expect(envelope.status).toBe("incomplete");
+		expect(envelope.truncated).toBe(true);
+	});
+
+	it("parses every completion claim the contract allows", () => {
+		expect(parseCompletionClaim("completed\nrest")).toBe("completed");
+		expect(parseCompletionClaim("**completed** — done")).toBe("completed");
+		expect(parseCompletionClaim("Complete: all tests pass")).toBe(
+			"completed",
+		);
+		expect(parseCompletionClaim("partial — half done")).toBe("partial");
+		expect(parseCompletionClaim("Partially completed the refactor")).toBe(
+			"partial",
+		);
+		expect(parseCompletionClaim("incomplete — blocked")).toBe("incomplete");
+		expect(parseCompletionClaim("failed: could not build")).toBe("failed");
+		// Not stated is not a claim in either direction.
+		expect(parseCompletionClaim("## Findings\n...")).toBeUndefined();
+		expect(parseCompletionClaim("   ")).toBeUndefined();
 	});
 });

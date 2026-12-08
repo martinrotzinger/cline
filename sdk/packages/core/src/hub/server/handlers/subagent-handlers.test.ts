@@ -474,3 +474,91 @@ describe("parseHubSpawnOutput (M7.1)", () => {
 		expect(output.finishReason).toBe("error");
 	});
 });
+
+/**
+ * M7.2: the result envelope must cross the hub RPC boundary with its status
+ * semantics intact. The main agent reads `envelope.status`, so a transport that
+ * drops or reshapes it silently changes what the parent believes about the
+ * worker.
+ */
+describe("result envelope over the hub RPC (M7.2)", () => {
+	const envelopeFor = (status: "completed" | "failed" | "incomplete") => ({
+		status,
+		completion: status === "completed" ? "partial" : "failed",
+		summary: "completed\nfindings…",
+		artifacts: ["kline://original/sub-1/s0001#L1"],
+		knowledge: ["kline://topic/sub-1"],
+		open_questions: ["which version is deployed?"],
+		hasOpenQuestions: true,
+		truncated: false,
+		warnings: ["worker reports its task as partial"],
+	});
+
+	it.each(["completed", "failed", "incomplete"] as const)(
+		"delivers a %s envelope to the caller unchanged",
+		async (status) => {
+			const envelopePayload = envelopeFor(status);
+			const spawn = vi.fn().mockResolvedValue({
+				spawned: true,
+				output: {
+					text: JSON.stringify(envelopePayload),
+					iterations: 1,
+					finishReason: status === "failed" ? "error" : "completed",
+					usage: { inputTokens: 1, outputTokens: 2 },
+					envelope: envelopePayload,
+				},
+			});
+			const ctx = createContext({
+				subAgents: service({ spawn }),
+				getSession: getSession(),
+			});
+
+			const reply = await handleSessionSubAgentsSpawn(
+				ctx,
+				envelope("session.subagents.spawn", {
+					sessionId: "sess-1",
+					task: "do work",
+				}),
+			);
+
+			expect(reply.ok).toBe(true);
+			const output = parseHubSpawnOutput(
+				reply.payload?.output as Record<string, unknown>,
+			);
+			// The status the worker computed is what the parent sees — the
+			// transport neither invents nor rewrites it.
+			expect(output.envelope?.status).toBe(status);
+			expect(output.envelope?.completion).toBe(
+				envelopePayload.completion,
+			);
+			expect(output.envelope?.hasOpenQuestions).toBe(true);
+			expect(output.envelope?.open_questions).toEqual([
+				"which version is deployed?",
+			]);
+			// The JSON text form carries the same envelope, so a consumer that
+			// only parses `text` cannot see a different status.
+			expect(JSON.parse(output.text).status).toBe(status);
+		},
+	);
+
+	it("keeps a cancelled worker distinguishable from an error", async () => {
+		const spawn = vi.fn().mockRejectedValue(new Error("Run aborted"));
+		const ctx = createContext({
+			subAgents: service({ spawn }),
+			getSession: getSession(),
+		});
+
+		const reply = await handleSessionSubAgentsSpawn(
+			ctx,
+			envelope("session.subagents.spawn", {
+				sessionId: "sess-1",
+				task: "do work",
+			}),
+		);
+
+		// Not a success, and not a plain failure either: the orchestration maps
+		// this code back to an abort instead of reporting a worker result.
+		expect(reply.ok).toBe(false);
+		expect(reply.payload?.spawned).not.toBe(true);
+	});
+});

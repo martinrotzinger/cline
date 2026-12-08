@@ -24,8 +24,53 @@ import {
 	type SubAgentConsolidationOutcome,
 } from "../../context/kline/subagent-consolidation";
 
+/**
+ * M7.2 — what the parent is told about the delegated run.
+ *
+ * The envelope deliberately carries TWO independent facts, because
+ * "the run ended" and "the task is done" are not the same statement:
+ *
+ * - `status` describes the RUN's technical outcome. It is derived from the
+ *   runtime's `finishReason` (never from the model's prose), so a worker
+ *   cannot report itself successful by writing "completed" in its report,
+ *   and cannot be forced into "incomplete" by mentioning open questions.
+ *
+ *   | status       | meaning                                                       |
+ *   |--------------|---------------------------------------------------------------|
+ *   | `completed`  | The run ended normally: the model finished its turn and the    |
+ *   |              | runtime stopped on its own (finishReason `completed`).         |
+ *   | `incomplete` | The run was cut short by a LIMIT, not by the model deciding    |
+ *   |              | it was done (output-token cap, iteration cap, repeated         |
+ *   |              | mistakes). The report may be missing its conclusion — treat    |
+ *   |              | `truncated`/`open_questions` as load-bearing.                  |
+ *   | `failed`     | The run ended in an error or was cancelled before it could     |
+ *   |              | produce its report.                                            |
+ *
+ * - `completion` describes the TASK's CONTENT, as self-declared by the worker
+ *   in the first line of its report (`completed` / `partial` / `incomplete` /
+ *   `failed`). This is the only place a partially done task is visible; it is
+ *   never inferred from prose elsewhere and never overrides `status`.
+ *
+ * A run can be `status: "completed"` with `completion: "partial"` — that is the
+ * normal shape for "worked fine, did not finish everything", and the parent must
+ * keep the open questions in that case instead of reading success into it.
+ */
 export interface SubAgentResultEnvelope {
+	/** Technical outcome of the run, derived from the runtime's finishReason. */
 	status: "completed" | "failed" | "incomplete";
+	/**
+	 * The worker's own statement about how much of the TASK it finished,
+	 * parsed from the report's first line. `undefined` when the report does not
+	 * start with a recognizable status line (e.g. old prompts, or a report
+	 * that opens with a heading).
+	 */
+	completion?: SubAgentCompletion;
+	/**
+	 * True when the worker declared open questions or unverified details.
+	 * These do not make the run `incomplete` — a finished run may legitimately
+	 * leave follow-ups — but the parent must not drop them.
+	 */
+	hasOpenQuestions?: boolean;
 	/**
 	 * The subagent's complete final report, verbatim (only trimmed). Never
 	 * clamped to a token budget by the runtime.
@@ -48,18 +93,59 @@ export interface SubAgentResultEnvelope {
 	warnings: string[];
 }
 
+/**
+ * Technical outcome the worker claims for its own task, parsed from the first
+ * line of its report. Ordered from most to least complete.
+ */
+export type SubAgentCompletion =
+	| "completed"
+	| "partial"
+	| "incomplete"
+	| "failed";
+
+/**
+ * Map the runtime's `AgentFinishReason` to the envelope's run status.
+ *
+ * M7.2 correction: this function used to switch on MODEL finish reasons
+ * (`stop` / `max-tokens` / `tool-calls` / `unknown`), but the value it is
+ * given is the RUNTIME's `AgentFinishReason` — `completed` / `max_iterations`
+ * / `aborted` / `mistake_limit` / `error` (see
+ * `sdk/packages/shared/src/agents/types.ts`). Those vocabularies only overlap
+ * on `aborted` and `error`, so every normally finished run fell into the
+ * `default` branch and was reported as `incomplete` — the parent then saw
+ * `finishReason: "completed"` next to `status: "incomplete"` for a healthy
+ * worker. Provider-level reasons (`stop`, `max-tokens`, ...) are still
+ * accepted so a caller that passes a raw provider reason keeps the old,
+ * conservative interpretation instead of silently reading as success.
+ *
+ * Nothing here inspects the report text: a worker cannot promote itself to
+ * `completed` by writing "completed", and cannot be demoted to `incomplete`
+ * by leaving open questions (that is `completion` / `hasOpenQuestions`).
+ */
 export function envelopeStatusFromFinishReason(
 	finishReason: string | undefined,
 ): SubAgentResultEnvelope["status"] {
 	switch (finishReason) {
+		// Runtime finish reasons (the normal input).
+		case "completed":
 		case "stop":
 			return "completed";
+		// A limit stopped the run, not the model's own decision: the report may
+		// be missing its conclusion, so it must not read as success.
+		case "max_iterations":
+		case "mistake_limit":
+		case "max-tokens":
+		case "tool-calls":
+		case "unknown":
+			return "incomplete";
 		case "aborted":
 		case "error":
 		case "content-filter":
 			return "failed";
 		default:
-			// "max-tokens", "tool-calls", "unknown" — result may be cut off.
+			// An unrecognized reason means the run's outcome cannot be verified.
+			// Reporting `completed` would be an unfounded success claim, so this
+			// stays `incomplete` — as it was before M7.2.
 			return "incomplete";
 	}
 }
@@ -88,6 +174,48 @@ export function extractOpenQuestions(text: string): string[] {
 	return questions;
 }
 
+/**
+ * Parse the worker's self-declared task completion from the first line of its
+ * report, per the result contract ("First line: status — ...").
+ *
+ * This is the CONTENT half of the envelope and is intentionally separate from
+ * `status` (the run's technical outcome). It tolerates the report shapes that
+ * actually reach us: a bare word, a word with a dash or colon, trailing prose,
+ * and the `partial` / `partially completed` spelling a worker uses when it
+ * finished only part of its assignment.
+ *
+ * Returns `undefined` when the first line does not declare a status — that is
+ * "not stated", which must never be read as either success or failure.
+ */
+export function parseCompletionClaim(
+	text: string,
+): SubAgentCompletion | undefined {
+	const firstLine = text
+		.split("\n")
+		.map((line) => line.trim())
+		.find((line) => line.length > 0);
+	if (!firstLine) {
+		return undefined;
+	}
+	// Strip list/emphasis decoration a model may put around the word.
+	const cleaned = firstLine
+		.replace(/^[-*+>#\s]+/, "")
+		.replace(/[*_`]/g, "")
+		.trim();
+	const match = cleaned.match(
+		/^(completed|complete|partial(?:ly)?(?:\s+completed)?|incomplete|failed)\b/i,
+	);
+	if (!match) {
+		return undefined;
+	}
+	const word = match[1]?.toLowerCase() ?? "";
+	if (word.startsWith("partial")) {
+		return "partial";
+	}
+	// "complete" is the adjective spelling of the same claim as "completed".
+	return word === "complete" ? "completed" : (word as SubAgentCompletion);
+}
+
 /** Input the spawn tool hands to result post-processing. */
 export interface BuildSubAgentResultEnvelopeInput {
 	task: string;
@@ -114,15 +242,38 @@ export interface SubAgentResultEnvelopeWithOutcome {
 export async function buildSubAgentResultEnvelope(
 	input: BuildSubAgentResultEnvelopeInput,
 ): Promise<SubAgentResultEnvelopeWithOutcome> {
+	const openQuestions = extractOpenQuestions(input.resultText);
+	const completion = parseCompletionClaim(input.resultText);
 	const envelope: SubAgentResultEnvelope = {
 		status: envelopeStatusFromFinishReason(input.finishReason),
+		...(completion ? { completion } : {}),
 		summary: input.resultText.trim(),
 		artifacts: [],
 		knowledge: [],
-		open_questions: extractOpenQuestions(input.resultText),
+		open_questions: openQuestions,
+		hasOpenQuestions: openQuestions.length > 0,
 		truncated: subagentRunTruncated(input.finishReason),
 		warnings: [],
 	};
+	// Two facts that the status alone cannot express, surfaced where the parent
+	// actually reads them (the summary it is handed). Neither changes `status`:
+	// a finished run stays `completed` even when the worker says it only got
+	// part of the way, so nothing about an unfinished task is lost.
+	if (
+		envelope.status === "completed" &&
+		(completion === "partial" ||
+			completion === "incomplete" ||
+			completion === "failed")
+	) {
+		envelope.warnings.push(
+			`The run finished normally but the worker reports its task as ${completion}; treat the open questions and remaining work as outstanding.`,
+		);
+	}
+	if (envelope.status !== "completed" && completion === "completed") {
+		envelope.warnings.push(
+			`The worker reports its task as completed, but the run was stopped by the runtime (${input.finishReason ?? "unknown reason"}); the report may be cut off.`,
+		);
+	}
 	let consolidation: SubAgentConsolidationOutcome | undefined;
 	if (input.consolidator) {
 		try {
