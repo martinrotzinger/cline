@@ -5237,6 +5237,125 @@ describe("M7: gateway metadata drives the auto-compaction decision", () => {
 		expect(notices).toContain("auto-compacting");
 	});
 
+	// --- M7.2: the trigger is where the budget says it is, and nowhere else ---
+
+	/**
+	 * Build the prepare-turn with a verified gateway budget, WITHOUT triggering
+	 * the request-level checks: the same `model.info` the runtime would pass,
+	 * plus a caller-controlled transcript size.
+	 */
+	async function prepareAtGatewayBudget(
+		modelId: string,
+		maxInputTokens: number,
+		context: { systemPrompt: string; messages: MessageWithMetadata[] },
+		options: { overflowRecovery?: boolean } = {},
+	) {
+		stubModelInfo([
+			{
+				model_name: modelId,
+				litellm_params: { model: `openai/${modelId}` },
+				model_info: { max_input_tokens: maxInputTokens },
+			},
+		]);
+		const resolved = await resolveProviderConfig(
+			"openai-compatible",
+			undefined,
+			{
+				providerId: "openai-compatible",
+				modelId,
+				apiKey: "gateway-key",
+				baseUrl: `http://${modelId}.gateway.test:4000`,
+			} as ProviderConfig,
+		);
+		const info = resolved?.knownModels?.[modelId];
+		expect(info?.maxInputTokens).toBe(maxInputTokens);
+
+		const compact = vi.fn((_context: CoreCompactionContext) => ({
+			messages: [{ role: "user" as const, content: "Compacted" }],
+		}));
+		const prepareTurn = createContextCompactionPrepareTurn({
+			providerId: "openai-compatible",
+			modelId,
+			compaction: { enabled: true, compact },
+		});
+		const result = await prepareTurn?.({
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			parentAgentId: null,
+			iteration: 1,
+			abortSignal: new AbortController().signal,
+			overflowRecovery: options.overflowRecovery,
+			systemPrompt: context.systemPrompt,
+			tools: [],
+			messages: context.messages,
+			apiMessages: context.messages,
+			model: { id: modelId, provider: "openai-compatible", info },
+			emitStatusNotice: () => {},
+		});
+		return { compact, result };
+	}
+
+	it("does not compact below the verified 0.9 trigger of a 180000 budget", async () => {
+		// 180000 * 0.9 = 162000. A ~133K-token request must be left alone:
+		// compacting early is a correctness bug of its own (it throws away work
+		// the provider would have accepted).
+		const { compact, result } = await prepareAtGatewayBudget(
+			"below-threshold",
+			180_000,
+			{
+				systemPrompt: "",
+				messages: [{ role: "user", content: "x".repeat(400_000) }],
+			},
+		);
+		expect(compact).not.toHaveBeenCalled();
+		expect(result).toBeUndefined();
+	});
+
+	it("compacts once the request reaches the verified 0.9 trigger", async () => {
+		// ~220K estimated tokens: past the 162000 trigger, so compaction runs.
+		const { compact } = await prepareAtGatewayBudget("at-threshold", 180_000, {
+			systemPrompt: "",
+			messages: [{ role: "user", content: "x".repeat(660_000) }],
+		});
+		expect(compact).toHaveBeenCalledTimes(1);
+	});
+
+	it("recovers from a provider ContextWindowExceededError regardless of the estimate", async () => {
+		// Overflow recovery must compact even when the estimate says the request
+		// fits: the provider has already rejected it, so the estimate is
+		// demonstrably wrong.
+		const { compact } = await prepareAtGatewayBudget(
+			"overflow",
+			180_000,
+			{
+				systemPrompt: "",
+				messages: [{ role: "user", content: "short" }],
+			},
+			{ overflowRecovery: true },
+		);
+		expect(compact).toHaveBeenCalledTimes(1);
+	});
+
+	it("adopts a smaller budget when the model changes mid-conversation", async () => {
+		// Same transcript, two different gateway-reported budgets: the smaller
+		// model must compact where the larger one did not. Nothing may carry the
+		// optimistic limit across the switch.
+		const messages: MessageWithMetadata[] = [
+			{ role: "user", content: "x".repeat(400_000) },
+		];
+		const large = await prepareAtGatewayBudget("switch-large", 400_000, {
+			systemPrompt: "",
+			messages,
+		});
+		expect(large.compact).not.toHaveBeenCalled();
+
+		const small = await prepareAtGatewayBudget("switch-small", 64_000, {
+			systemPrompt: "",
+			messages,
+		});
+		expect(small.compact).toHaveBeenCalledTimes(1);
+	});
+
 	it("does not compact a request the gateway's window accommodates", async () => {
 		// The same request against a verified 200K budget: still under the
 		// 0.9 trigger, so compaction must stay out of the way. This is the

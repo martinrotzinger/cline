@@ -337,13 +337,15 @@ describe("worker result envelope reaches the main agent intact (M7.2)", () => {
 			warnings: [],
 		};
 		const pipeline = makePipeline({
-			spawnWorker: vi.fn<DelegationWorkerPipeline["spawnWorker"]>(
-				async () => ({
-					workerText: JSON.stringify(envelope),
-					finishReason:
-						status === "completed" ? "completed" : status === "failed" ? "error" : "max_iterations",
-				}),
-			),
+			spawnWorker: vi.fn<DelegationWorkerPipeline["spawnWorker"]>(async () => ({
+				workerText: JSON.stringify(envelope),
+				finishReason:
+					status === "completed"
+						? "completed"
+						: status === "failed"
+							? "error"
+							: "max_iterations",
+			})),
 		});
 		await setMode("always");
 		const plan = await makeComposer(pipeline).compose({

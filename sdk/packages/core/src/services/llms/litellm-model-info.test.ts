@@ -14,17 +14,20 @@
  * naming the fallback. No estimate may be presented as a measured limit.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { resolveProviderMaxInputTokens } from "../../extensions/context/compaction-shared";
 import {
 	BUDGET_FALLBACK_MAX_INPUT_TOKENS,
 	BUDGET_TRIGGER_RATIO,
 	resolveContextBudget,
 } from "../../extensions/context/context-budget";
+import { resolveKnownModelsFromConfig } from "../llms/handler-factory";
 import {
 	clearLiveModelsCatalogCache,
 	clearPrivateModelsCatalogCache,
 	isPrivateModelCatalogProvider,
 	resolveProviderConfig,
 } from "./provider-defaults";
+
 import type { ModelInfo } from "./provider-settings";
 
 afterEach(() => {
@@ -533,5 +536,244 @@ describe("metadata tracking across a session", () => {
 			budgetFromModelInfo(second?.knownModels?.["rerated-model"])
 				.maxInputTokens,
 		).toBe(16_000);
+	});
+});
+
+/**
+ * M7.2: the metadata life cycle for a dynamically named gateway alias — the
+ * shape that produced the `general` / 180000 case. A gateway that announces a
+ * limit only later must move the session from the conservative fallback to the
+ * verified budget, and a *new* session must pick the announced value up.
+ */
+describe("M7.2: a gateway alias that gains a limit later", () => {
+	const config = (token: string | undefined) =>
+		({
+			providerId: "openai-compatible" as const,
+			modelId: "general",
+			baseUrl: "http://alias.gateway.test:4000/v1",
+			...(token ? { apiKey: token } : {}),
+		}) as ProviderConfig;
+
+	/** Serve the given `/model/info` entries for every subsequent probe. */
+	function serve(entries: unknown[]) {
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockResolvedValue(jsonResponse({ data: entries })),
+		);
+	}
+
+	const noLimits = [
+		{ model_name: "general", litellm_params: { model: "openai/general" } },
+	];
+	const withLimit = [
+		{
+			model_name: "general",
+			litellm_params: { model: "openai/general" },
+			model_info: { max_input_tokens: 180_000 },
+		},
+	];
+
+	it("falls back conservatively while the gateway announces no limit", async () => {
+		serve(noLimits);
+		const info = (
+			await resolveOpenAiCompatible(
+				"http://alias.gateway.test:4000/v1",
+				"general",
+			)
+		)?.general;
+
+		const budget = budgetFromModelInfo(info);
+		expect(budget.conservative).toBe(true);
+		expect(budget.maxInputTokens).toBe(BUDGET_FALLBACK_MAX_INPUT_TOKENS);
+		expect(budget.details.warnings.join(" ")).toMatch(
+			/No source reported an input limit/i,
+		);
+	});
+
+	it("uses the announced 180000 for a new session and triggers at 0.9", async () => {
+		serve(withLimit);
+		const info = (
+			await resolveOpenAiCompatible(
+				"http://alias.gateway.test:4000/v1",
+				"general",
+			)
+		)?.general;
+
+		expect(info?.maxInputTokens).toBe(180_000);
+		expect(info?.metadata?.limitsSource).toBe("litellm-model-info");
+		expect(info?.metadata?.limitsInputSource).toBe("explicit-input");
+
+		const budget = budgetFromModelInfo(info);
+		expect(budget.conservative).toBe(false);
+		expect(budget.source).toBe("provider-runtime");
+		expect(budget.maxInputTokens).toBe(180_000);
+		// The established 90% policy, unchanged by M7.2.
+		expect(budget.effectiveTriggerTokens).toBe(162_000);
+	});
+
+	it("picks up a limit announced while the session is running", async () => {
+		// First read: the gateway knows nothing yet.
+		serve(noLimits);
+		const before = await resolveOpenAiCompatible(
+			"http://alias.gateway.test:4000/v1",
+			"general",
+		);
+		expect(budgetFromModelInfo(before?.general).conservative).toBe(true);
+
+		// The operator edits the gateway config; the running gateway now
+		// reports the limit. With a zero TTL every resolution re-probes, so the
+		// next turn's `model.info` carries the new budget — no restart needed.
+		serve(withLimit);
+		const after = await resolveOpenAiCompatible(
+			"http://alias.gateway.test:4000/v1",
+			"general",
+		);
+		expect(after?.general?.maxInputTokens).toBe(180_000);
+		expect(budgetFromModelInfo(after?.general).effectiveTriggerTokens).toBe(
+			162_000,
+		);
+	});
+
+	it("keeps a stale reading for the TTL window by default", async () => {
+		// The production default is a 5 minute TTL (the metadata reader's
+		// `DEFAULT_PRIVATE_MODELS_CACHE_TTL_MS`). A gateway edit is therefore
+		// visible to a new session immediately only if the TTL has elapsed;
+		// this is the deliberate stability/correctness trade-off behind the
+		// "restart the session" guidance.
+		serve(noLimits);
+		const resolved = await resolveProviderConfig(
+			"openai-compatible",
+			undefined,
+			config("gateway-key"),
+		);
+		expect(
+			budgetFromModelInfo(resolved?.knownModels?.general).conservative,
+		).toBe(true);
+
+		serve(withLimit);
+		const stillCached = await resolveProviderConfig(
+			"openai-compatible",
+			undefined,
+			config("gateway-key"),
+		);
+		expect(stillCached?.knownModels?.general?.maxInputTokens).toBeUndefined();
+
+		clearPrivateModelsCatalogCache();
+		const refreshed = await resolveProviderConfig(
+			"openai-compatible",
+			undefined,
+			config("gateway-key"),
+		);
+		expect(refreshed?.knownModels?.general?.maxInputTokens).toBe(180_000);
+	});
+
+	it("requires a credential: without one the gateway is never asked", async () => {
+		// Metadata is a convenience, not a precondition — but an unauthenticated
+		// gateway cannot describe itself, and the budget must say so instead of
+		// silently assuming the generic default is measured.
+		serve(withLimit);
+		clearPrivateModelsCatalogCache();
+		const resolved = await resolveProviderConfig(
+			"openai-compatible",
+			{ cacheTtlMs: 0, loadPrivateOnAuth: true },
+			config(undefined),
+		);
+		expect(resolved?.knownModels?.general).toBeUndefined();
+
+		const budget = budgetFromModelInfo(resolved?.knownModels?.general);
+		expect(budget.conservative).toBe(true);
+		expect(budget.maxInputTokens).toBe(BUDGET_FALLBACK_MAX_INPUT_TOKENS);
+	});
+
+	it("keeps a gateway-served alias authoritative over a bundled catalog entry", async () => {
+		// `general` is not a bundled id, but a colliding one must not let an
+		// optimistic catalogue window re-open a limit the gateway already set.
+		serve(withLimit);
+		const models = await resolveOpenAiCompatible(
+			"http://alias.gateway.test:4000/v1",
+			"general",
+		);
+		expect(models?.general?.maxInputTokens).toBe(180_000);
+		expect(models?.general?.contextWindow).toBeUndefined();
+		// With no competing window, the prompt budget stays exactly what the
+		// gateway reported — not 0.9 of it, and not the catalog's value.
+		expect(budgetFromModelInfo(models?.general).maxInputTokens).toBe(180_000);
+	});
+});
+
+/**
+ * M7.2: what wins when the user has an explicit context window configured AND
+ * the gateway reports a limit. This is the one place a persisted setting can
+ * override live metadata, so it must be explicit rather than incidental.
+ */
+describe("M7.2: configured limit vs. gateway metadata", () => {
+	/**
+	 * Resolve a model exactly as the runtime does, then reduce it to the prompt
+	 * budget with the same function the compaction pipeline uses. Passing a
+	 * configured window models `ProviderSettings.contextWindow` arriving through
+	 * `ProviderConfig.maxInputTokens` (the providers.json path).
+	 */
+	function budgetWithConfiguredWindow(configured?: number) {
+		const modelId = "general";
+		vi.stubGlobal(
+			"fetch",
+			vi.fn().mockResolvedValue(
+				jsonResponse({
+					data: [
+						{
+							model_name: modelId,
+							litellm_params: { model: "openai/general" },
+							model_info: { max_input_tokens: 180_000 },
+						},
+					],
+				}),
+			),
+		);
+		const knownModels = {
+			[modelId]: {
+				id: modelId,
+				maxInputTokens: 180_000,
+				metadata: { limitsSource: "litellm-model-info" },
+			},
+		};
+		const providerConfig = {
+			providerId: "openai-compatible",
+			modelId,
+			knownModels,
+			...(configured !== undefined ? { maxInputTokens: configured } : {}),
+		} as ProviderConfig;
+		// The runtime budget input is `model.info` (see the compaction turn).
+		const info = resolveKnownModelsFromConfig({
+			providerId: "openai-compatible",
+			modelId,
+			providerConfig,
+			knownModels,
+		} as never)?.[modelId];
+		return {
+			info,
+			budget: budgetFromModelInfo(info),
+			maxInputTokens: resolveProviderMaxInputTokens(providerConfig),
+		};
+	}
+
+	it("uses the gateway's 180000 when nothing is configured", () => {
+		const { maxInputTokens, budget } = budgetWithConfiguredWindow();
+		expect(maxInputTokens).toBe(180_000);
+		expect(budget.maxInputTokens).toBe(180_000);
+	});
+
+	it("lets an explicit configured window win over the gateway", () => {
+		// Documented precedence: a caller-configured limit is authoritative for
+		// the selected model (it is projected onto the model definition the
+		// gateway sees). 96000 is a deliberate under-estimate the user chose.
+		const { maxInputTokens, info } = budgetWithConfiguredWindow(96_000);
+		expect(maxInputTokens).toBe(96_000);
+		expect(info?.maxInputTokens).toBe(96_000);
+	});
+
+	it("ignores a configured value that is not a positive integer", () => {
+		const { maxInputTokens } = budgetWithConfiguredWindow(0);
+		// 0 is treated as absent, so the gateway's verified value still applies.
+		expect(maxInputTokens).toBe(180_000);
 	});
 });

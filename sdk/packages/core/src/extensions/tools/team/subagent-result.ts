@@ -18,11 +18,11 @@
  *   archived originals.
  */
 
-import type { KlineContextStore } from "../../context/kline/types";
 import {
 	consolidateSubAgentResult,
 	type SubAgentConsolidationOutcome,
 } from "../../context/kline/subagent-consolidation";
+import type { KlineContextStore } from "../../context/kline/types";
 
 /**
  * M7.2 — what the parent is told about the delegated run.
@@ -164,7 +164,7 @@ export function subagentRunTruncated(
 /** Extract "open question"-style markers from the result text, uncut. */
 export function extractOpenQuestions(text: string): string[] {
 	const questions: string[] = [];
-	const pattern = /^(?:OPEN QUESTION|OPEN QUESTIONS?)\s*[:\-]\s*(.+)$/gim;
+	const pattern = /^(?:OPEN QUESTION|OPEN QUESTIONS?)\s*[:-]\s*(.+)$/gim;
 	for (const match of text.matchAll(pattern)) {
 		const question = match[1]?.replace(/\s+/g, " ").trim();
 		if (question) {

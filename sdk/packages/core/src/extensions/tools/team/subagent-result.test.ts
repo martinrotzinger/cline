@@ -13,8 +13,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createKlineContextStore } from "../../context/kline/kline-store";
 import {
-	consolidateSubAgentResult,
 	buildSubAgentTopicSlug,
+	consolidateSubAgentResult,
 } from "../../context/kline/subagent-consolidation";
 import { KLINE_LIMITS } from "../../context/kline/thematic-store";
 import {
@@ -32,7 +32,12 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	await rm(rootDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+	await rm(rootDir, {
+		recursive: true,
+		force: true,
+		maxRetries: 10,
+		retryDelay: 50,
+	});
 });
 
 const FIFTY_K_CHARS = `log line: frame dropped\n`.repeat(2_300); // ≈ 12.5k tokens
@@ -91,12 +96,8 @@ describe("SubAgentResultEnvelope (M3: no artificial limits)", () => {
 		// M7.2: the runtime's AgentFinishReason vocabulary, not the provider's.
 		// A normal finish must read as success; a limit must not.
 		expect(envelopeStatusFromFinishReason("completed")).toBe("completed");
-		expect(envelopeStatusFromFinishReason("max_iterations")).toBe(
-			"incomplete",
-		);
-		expect(envelopeStatusFromFinishReason("mistake_limit")).toBe(
-			"incomplete",
-		);
+		expect(envelopeStatusFromFinishReason("max_iterations")).toBe("incomplete");
+		expect(envelopeStatusFromFinishReason("mistake_limit")).toBe("incomplete");
 		expect(envelopeStatusFromFinishReason("aborted")).toBe("failed");
 		expect(envelopeStatusFromFinishReason("error")).toBe("failed");
 	});
@@ -110,9 +111,7 @@ describe("SubAgentResultEnvelope (M3: no artificial limits)", () => {
 		expect(envelopeStatusFromFinishReason("content-filter")).toBe("failed");
 		expect(envelopeStatusFromFinishReason(undefined)).toBe("incomplete");
 		// Unknown vocabulary is not evidence of success.
-		expect(envelopeStatusFromFinishReason("something-new")).toBe(
-			"incomplete",
-		);
+		expect(envelopeStatusFromFinishReason("something-new")).toBe("incomplete");
 	});
 
 	it("collects every OPEN QUESTION marker, uncut", () => {
@@ -395,7 +394,9 @@ describe("SubAgentResultEnvelope status semantics (M7.2)", () => {
 		// ...but the task is not done, and the parent is told so explicitly.
 		expect(envelope.completion).toBe("partial");
 		expect(envelope.hasOpenQuestions).toBe(true);
-		expect(envelope.warnings.join(" ")).toContain("reports its task as partial");
+		expect(envelope.warnings.join(" ")).toContain(
+			"reports its task as partial",
+		);
 	});
 
 	it("reports a cancelled run as failed regardless of the report", async () => {
@@ -432,9 +433,7 @@ describe("SubAgentResultEnvelope status semantics (M7.2)", () => {
 	it("parses every completion claim the contract allows", () => {
 		expect(parseCompletionClaim("completed\nrest")).toBe("completed");
 		expect(parseCompletionClaim("**completed** — done")).toBe("completed");
-		expect(parseCompletionClaim("Complete: all tests pass")).toBe(
-			"completed",
-		);
+		expect(parseCompletionClaim("Complete: all tests pass")).toBe("completed");
 		expect(parseCompletionClaim("partial — half done")).toBe("partial");
 		expect(parseCompletionClaim("Partially completed the refactor")).toBe(
 			"partial",
