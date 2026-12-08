@@ -29,6 +29,7 @@ import {
 } from "./provider-defaults";
 
 import type { ModelInfo } from "./provider-settings";
+import type { ProviderConfig } from "../../types/provider-settings";
 
 afterEach(() => {
 	clearLiveModelsCatalogCache();
